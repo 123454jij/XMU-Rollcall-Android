@@ -67,6 +67,9 @@ class Api {
             else cookies.put(c.name(),c.value());
         }
     }
+    WebSocket openSocket(WebSocketListener listener){
+        return http.newWebSocket(request("/socket.io/?EIO=4&transport=websocket").build(),listener);
+    }
     void close(){stopped=true;http.dispatcher().cancelAll();http.connectionPool().evictAll();}
     Request.Builder request(String path){
         return new Request.Builder().url(BASE+path).header("Accept","application/json, text/plain, */*")

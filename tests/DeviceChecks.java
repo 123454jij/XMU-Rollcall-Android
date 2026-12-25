@@ -40,7 +40,10 @@ public class DeviceChecks extends Instrumentation {
         }finally{listener.stop();api.close();}
         Check.verify(sent.size()==3&&sent.get(2).equals("41/schoolTimeTable,"),"leave");
     }
-    @Override public void onCreate(Bundle args){super.onCreate(args);start();}
+    private boolean capture;
+    @Override public void onCreate(Bundle args){
+        super.onCreate(args);capture=args!=null&&"1".equals(args.getString("capture"));start();
+    }
     @Override public void onStart(){
         Bundle result=new Bundle();boolean ok=false;
         try{
@@ -66,6 +69,7 @@ public class DeviceChecks extends Instrumentation {
             Check.verify(!s.writeError,"durable removal");
             Store.instance=null;
             Check.verify(Store.get(c).current()==null&&Store.get(c).users().isEmpty(),"delete sessions");
+            new MonitorChecks(this,Store.get(c),capture).run();
             result.putString("result","OK - "+Check.checks+" Android checks");ok=true;
         }catch(Throwable err){
             result.putString("failure",android.util.Log.getStackTraceString(err));

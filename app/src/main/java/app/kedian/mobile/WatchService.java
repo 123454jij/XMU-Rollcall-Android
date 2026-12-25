@@ -11,7 +11,28 @@ import java.io.*;
 import javax.net.ssl.*;
 
 public final class WatchService extends Service implements Engine.Events {
-    static final String STOP="app.kedian.mobile.STOP";
+    static final String PAUSE="app.kedian.mobile.PAUSE", RESUME="app.kedian.mobile.RESUME";
+    interface ClientFactory {Api create(String cookies);}
+    static volatile ClientFactory clients=Api::new;
+    /** In-process only. A pause holds no Activity, session cookie, code, or location. */
+    static final class Paused {
+        final String id;
+        final long elapsed;
+        final int polls;
+        final Set<String> attempted;
+        Paused(WatchService service){
+            id=service.user.id;
+            elapsed=service.now()-service.start;
+            polls=service.polls;
+            attempted=new HashSet<>(service.engine.attempted);
+        }
+    }
+    private static volatile Paused paused;
+    static Paused pausedFor(Store.Account account){
+        Paused p=paused;
+        return p!=null&&account!=null&&p.id.equals(account.id)?p:null;
+    }
+    static void resetSession(){paused=null;lastNote="";revision++;}
     static volatile WatchService running;
     static volatile String lastNote="";
     static volatile long revision;
@@ -43,13 +64,17 @@ public final class WatchService extends Service implements Engine.Events {
             .setContentText(info).setSmallIcon(R.drawable.notify).setColor(0xff007565).setContentIntent(tap)
             .setOngoing(ongoing).setAutoCancel(!ongoing).setShowWhen(!ongoing).setVisibility(Notification.VISIBILITY_PRIVATE);
         if(ongoing){
-            PendingIntent halt=PendingIntent.getService(this,1,new Intent(this,WatchService.class).setAction(STOP),PendingIntent.FLAG_IMMUTABLE);
-            b.addAction(new Notification.Action.Builder((android.graphics.drawable.Icon)null,"停止监控",halt).build());
+            PendingIntent halt=PendingIntent.getService(this,1,new Intent(this,WatchService.class).setAction(PAUSE),PendingIntent.FLAG_IMMUTABLE);
+            b.addAction(new Notification.Action.Builder((android.graphics.drawable.Icon)null,"暂停监控",halt).build());
         }
         return b.build();
     }
     public int onStartCommand(Intent intent,int flags,int startId){
-        if(intent==null||STOP.equals(intent.getAction())){finishWatch("监控已停止",false);return START_NOT_STICKY;}
+        if(intent==null){finishWatch("监控已停止",false);return START_NOT_STICKY;}
+        if(PAUSE.equals(intent.getAction())){
+            if(running==this)pauseWatch();else stopSelf(startId);
+            return START_NOT_STICKY;
+        }
         if(worker!=null)return START_NOT_STICKY;
         store=Store.get(this);user=store.current();
         int radar=store.num("radar",0);
@@ -65,13 +90,26 @@ public final class WatchService extends Service implements Engine.Events {
         if(radar==1 && !Locator.permission(this)){finishWatch("请允许精确定位，或切换雷达模式",true);return START_NOT_STICKY;}
         String device=store.str("device","");
         if(device.isEmpty()){device=UUID.randomUUID().toString();store.set("device",device);}
-        api=new Api(user.cookies);
+        Paused previous=RESUME.equals(intent.getAction())?pausedFor(user):null;
+        if(RESUME.equals(intent.getAction())&&previous==null){
+            finishWatch("上次监控已结束，请重新开始",false);return START_NOT_STICKY;
+        }
+        api=clients.create(user.cookies);
         push=new Push(api,this::wake);
         engine=new Engine(api,push.codes,this,device,user.wait,store.yes("number",true),radar,store.places());
-        start=now();running=this;lastNote="";revision++;
+        long elapsed=previous==null?0:previous.elapsed;
+        if(previous!=null){
+            polls=previous.polls;
+            engine.attempted.addAll(previous.attempted);
+        }
+        start=now()-elapsed;paused=null;running=this;lastNote="";revision++;
         int minutes=store.num("timer",0);
-        if(minutes>0)main.postDelayed(()->finishWatch("已按定时设置停止",true),60000L*minutes);
-        worker=new Thread(this::runLoop,"course-watch");worker.start();
+        if(minutes>0){
+            long remain=60000L*minutes-elapsed;
+            if(remain<=0){finishWatch("已按定时设置停止",true);return START_NOT_STICKY;}
+            main.postDelayed(()->finishWatch("已按定时设置停止",true),remain);
+        }
+        worker=new Thread(()->runLoop(previous!=null),"course-watch");worker.start();
         return START_NOT_STICKY;
     }
     public long now(){return SystemClock.elapsedRealtime();}
@@ -86,7 +124,11 @@ public final class WatchService extends Service implements Engine.Events {
         return false;
     }
     private void update(String title,String content,int id){
-        if(!closed || id!=24)try{notices.notify(id,notification(title,content,id==24));}catch(SecurityException ignored){}
+        if(Looper.myLooper()!=Looper.getMainLooper()){
+            main.post(()->{if(!closed)update(title,content,id);});
+            return;
+        }
+        if(!closed||id==25)try{notices.notify(id,notification(title,content,id==24));}catch(SecurityException ignored){}
     }
     public void event(String title,String msg,int level){
         if(closed||user==null)return;
@@ -97,8 +139,9 @@ public final class WatchService extends Service implements Engine.Events {
         status=msg;revision++;
         if(!closed)update("课点签到 · 监控中",msg,24);
     }
+    public void rowsChanged(){if(!closed)revision++;}
     List<Engine.Row> rows(){return engine==null?Collections.emptyList():engine.rows;}
-    private void runLoop(){
+    private void runLoop(boolean resumed){
         int failures=0;
         boolean connected=false;
         String saved=user.cookies;
@@ -111,7 +154,8 @@ public final class WatchService extends Service implements Engine.Events {
                     if(!user.id.equals(Rules.id(p.opt("id"))))throw new Api.Problem(401,0);
                     if(closed)return;
                     connected=true;push.open();
-                    store.log(user.id,"开始监控","每 "+store.num("interval",60)+" 秒检查一次",0);
+                    if(closed)return;
+                    store.log(user.id,resumed?"继续监控":"开始监控","每 "+store.num("interval",60)+" 秒检查一次",0);
                 }
                 engine.tick();
                 if(closed)return;
@@ -156,16 +200,33 @@ public final class WatchService extends Service implements Engine.Events {
         }
     }
     private void end(String reason){main.post(()->finishWatch(reason,true));}
+    void pauseWatch(){
+        if(!closed&&running==this)shutdown("监控已暂停",false,true);
+    }
     void finishWatch(String reason,boolean alert){
+        shutdown(reason,alert,false);
+    }
+    // Closing pooled TLS connections can do network I/O. Mark all requests
+    // cancelled immediately but never perform that cleanup on the Android UI thread.
+    private void disconnect(){
+        api.stopped=true;
+        new Thread(()->{
+            if(worker!=null)worker.interrupt();
+            try{if(push!=null)push.stop();}
+            catch(RuntimeException err){android.util.Log.w("Watch","Push cleanup failed: "+err.getClass().getSimpleName());}
+            try{api.close();}
+            catch(RuntimeException err){android.util.Log.w("Watch","HTTP cleanup failed: "+err.getClass().getSimpleName());}
+        },"course-disconnect").start();
+    }
+    private void shutdown(String reason,boolean alert,boolean pause){
         if(!closed){
             closed=true;
-            lastNote=reason;
+            if(api!=null)disconnect();
+            if(pause)paused=new Paused(this);
+            lastNote=pause?"":reason;
             if(running==this)running=null;
             revision++;main.removeCallbacksAndMessages(null);
-            if(worker!=null)worker.interrupt();
-            if(push!=null)push.stop();
-            if(api!=null)api.close();
-            if(user!=null)store.log(user.id,"监控结束",reason,alert?3:0);
+            if(user!=null)store.log(user.id,pause?"暂停监控":"监控结束",pause?"可在首页继续":reason,alert?3:0);
             if(alert)update("课点签到 · 监控结束",reason,25);
             stopForeground(STOP_FOREGROUND_REMOVE);
         }

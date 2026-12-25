@@ -17,7 +17,8 @@ final class Push {
     private long last,timeout;
     private int delay=30;
     Push(Api api,Runnable signal){this.api=api;wake=signal;}
-    void open(){
+    synchronized void open(){
+        if(ended||api.stopped)return;
         timer.execute(this::connect);
         timer.scheduleAtFixedRate(this::watchdog,10,10,TimeUnit.SECONDS);
     }
@@ -28,7 +29,7 @@ final class Push {
         if(ended || api.stopped)return;
         status="连接中";opened=false;joined=false;
         last=SystemClock.elapsedRealtime();timeout=30000;
-        socket=api.http.newWebSocket(api.request("/socket.io/?EIO=4&transport=websocket").build(),new WebSocketListener(){
+        socket=api.openSocket(new WebSocketListener(){
             @Override public void onMessage(WebSocket w,String text){packet(w,text);}
             @Override public void onClosed(WebSocket w,int code,String reason){fail(w,null);}
             @Override public void onClosing(WebSocket w,int code,String reason){fail(w,null);}
@@ -36,7 +37,7 @@ final class Push {
         });
     }
     private synchronized void fail(WebSocket w,Response r){
-        if(ended || socket!=w)return;
+        if(ended || api.stopped || socket!=w)return;
         socket=null;w.cancel();
         int wait=delay;
         if(r!=null && (r.code()==403 || r.code()==429 || r.code()==401))
@@ -46,7 +47,7 @@ final class Push {
         timer.schedule(this::connect,wait,TimeUnit.SECONDS);
     }
     private synchronized void packet(WebSocket w,String msg){
-        if(ended||socket!=w)return;
+        if(ended||api.stopped||socket!=w)return;
         if(msg.length()>262144){fail(w,null);return;}
         last=SystemClock.elapsedRealtime();
         if(msg.startsWith("0")&&!opened){
@@ -66,10 +67,11 @@ final class Push {
         }else if(joined && codes.receive(msg,last))wake.run();
     }
     synchronized void stop(){
-        ended=true;timer.shutdownNow();
+        ended=true;codes.clear();timer.shutdownNow();
         if(socket!=null){
-            if(joined)socket.send("41"+Rules.NS+",");
-            socket.cancel();socket=null;
+            WebSocket old=socket;socket=null;
+            try{if(joined)old.send("41"+Rules.NS+",");}
+            finally{old.cancel();}
         }
     }
 }

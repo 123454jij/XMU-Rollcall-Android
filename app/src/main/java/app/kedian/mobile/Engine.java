@@ -13,6 +13,7 @@ final class Engine {
         void event(String title,String message,int level);
         JSONObject locate() throws InterruptedException;
         boolean stopped();
+        default void rowsChanged(){}
     }
     static final class Row {
         final Rules.Item item;final String status;
@@ -36,6 +37,8 @@ final class Engine {
     }
     private final Map<String,Track> tracks=new LinkedHashMap<>();
     private final ConcurrentHashMap<String,Action> pending=new ConcurrentHashMap<>();
+    // Only identifiers survive a pause. Never retain a code, a position or a queued PUT.
+    final Set<String> attempted=ConcurrentHashMap.newKeySet();
     private final Rules.CodeCache codes;
     private final String device,wait;
     private final Events events;
@@ -50,17 +53,49 @@ final class Engine {
         this.number=number;this.radar=radar;this.places=places;
     }
     boolean request(Action a){return pending.putIfAbsent(a.key,a)==null;}
+    String displayCode(Rules.Item item){
+        if(events.stopped()||item.kind!=Rules.NUMBER||item.expired||!(item.pending||item.signed))return null;
+        return codes.read(item.key,events.now());
+    }
+    // Publish matched cards before network-dependent work such as counting
+    // attendance or submitting. A slow response must not hide a received code.
+    private void previewNumbers(List<Rules.Item> live){
+        Map<String,Row> old=new HashMap<>();
+        for(Row row:rows)old.put(row.item.key,row);
+        List<Row> preview=new ArrayList<>();
+        for(Rules.Item item:live){
+            if(item.expired)continue;
+            Row row=old.get(item.key);
+            if(row!=null&&row.item.kind==item.kind&&row.item.pending==item.pending&&row.item.signed==item.signed){
+                preview.add(row);
+            }else if(item.kind==Rules.NUMBER&&(item.pending||item.signed)){
+                preview.add(locked(item,item.signed?"已签到":"正在核对签到状态"));
+            }
+        }
+        if(!preview.equals(rows)){
+            rows=Collections.unmodifiableList(preview);
+            events.rowsChanged();
+        }
+    }
     void tick()throws Exception{
         Set<String> requested=new HashSet<>(pending.keySet());
         List<Rules.Item> live=api.active();
         if(events.stopped())return;
         quick=false;
+        previewNumbers(live);
         List<Row> shown=new ArrayList<>();
         for(Rules.Item it:live){
             if(events.stopped())return;
             Action action=requested.remove(it.key)?pending.remove(it.key):null;
             Track t=tracks.get(it.key);
-            if(t==null){t=new Track();tracks.put(it.key,t);}
+            if(t==null){
+                t=new Track();
+                if(attempted.contains(it.key)){
+                    t.attempted=true;
+                    t.result="之前已尝试提交，请先核对平台记录";
+                }
+                tracks.put(it.key,t);
+            }
             Row row=check(it,t,action);
             if(row!=null)shown.add(row);
         }
@@ -73,7 +108,11 @@ final class Engine {
     private Row check(Rules.Item it,Track t,Action action)throws Exception {
         if(it.signed){
             if(t.seen&&!t.verified)events.event(it.title,"平台已确认签到",1);
-            t.verified=true;codes.close(it.key,events.now());return it.expired?null:locked(it,"已签到");
+            // A student's confirmation does not end the class rollcall. The code
+            // stays visible while it is active, but t.verified still blocks a retry.
+            t.verified=true;
+            if(it.expired)codes.close(it.key,events.now());
+            return it.expired?null:locked(it,"已签到");
         }
         if(!it.pending||t.verified||codes.stopped(it.key,events.now())){
             if(it.expired || !it.pending)codes.close(it.key,events.now());
@@ -144,6 +183,8 @@ final class Engine {
             code=codes.read(it.key,events.now());
             if(code==null)return manual(it,"推送已失效，请手动输入");
         }
+        attempted.add(it.key);
+        if(events.stopped())return locked(it,"已停止");
         t.attempted=true;t.result="结果未知，请核对后再操作";
         try{
             api.answer(it,code,place,device);
@@ -153,6 +194,7 @@ final class Engine {
         }catch(Api.Problem e){
             if(e.auth||e.retry){events.event(it.title,t.result,3);throw e;}
             if(!direct && it.kind==Rules.RADAR && radar==2 && (e.status==400 || e.status==422) && t.position+1<places.length()){
+                attempted.remove(it.key);
                 t.position++;t.attempted=false;quick=true;return manual(it,"该位置未通过，将检查下一处");
             }
             t.result="提交未通过（"+e.status+"），请手动核对";

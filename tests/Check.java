@@ -27,6 +27,7 @@ public class Check {
         int[] attendance={1,40};
         int submissions,countQueries,reads;
         boolean terminate,loseResponse,move,emptyLocation;
+        Runnable atCounts;
         int fail;
         long now=100;
         String code;
@@ -39,6 +40,7 @@ public class Check {
         @Override List<Rules.Item> active(){reads++;return live;}
         @Override int[] counts(String id){
             countQueries++;
+            if(atCounts!=null)atCounts.run();
             if(terminate)cache.receive(stop,now);
             if(move)cache.receive(start("0137"),now);
             return attendance;
@@ -117,6 +119,50 @@ public class Check {
         f=new Fake();f.live(row(11,1).put("course_id",77));e=f.make("0",true,0);f.cache.receive(start("0011"),99);e.tick();
         verify(f.submissions==0,"wrong course");
     }
+    static void visibleCodes()throws Exception{
+        Fake f=new Fake();
+        f.live(row(11,1),row(11,1).put("course_id",71),row(12,2),row(13,3));
+        Engine e=f.make("0",false,0);
+        e.tick();
+        Rules.Item first=e.rows.get(0).item,other=e.rows.get(1).item;
+        verify(e.displayCode(first)==null,"no placeholder digits");
+        f.cache.receive(start("0019"),f.now);
+        verify("0019".equals(e.displayCode(first))&&e.displayCode(other)==null,"new push reaches only its own card before poll");
+        f.cache.receive(start("0732").replace("70","71"),f.now);
+        f.cache.receive(start("1010").replace("\"rollcall_id\":11","\"rollcall_id\":12"),f.now);
+        f.cache.receive(start("1011").replace("\"rollcall_id\":11","\"rollcall_id\":13"),f.now);
+        e.tick();
+        verify("0732".equals(e.displayCode(other))&&"0019".equals(e.displayCode(first))&&f.submissions==0,"independent reminder cards");
+        verify(e.displayCode(e.rows.get(2).item)==null&&e.displayCode(e.rows.get(3).item)==null,"no digits on radar or QR");
+        f.cache.receive(start("0246"),f.now);
+        verify("0246".equals(e.displayCode(first)),"updated digits");
+        f.cache.receive(stop,f.now);
+        verify(e.displayCode(first)==null&&"0732".equals(e.displayCode(other)),"stop hides instantly in one course");
+        f.now+=Rules.CodeCache.TTL;
+        verify(e.displayCode(other)==null,"expiry without another network call");
+        f=new Fake();f.live(row(11,1));e=f.make("10%",true,0);f.cache.receive(start("0358"),f.now);
+        Engine waiting=e;
+        f.atCounts=()->verify(waiting.rows.size()==1&&"0358".equals(waiting.displayCode(waiting.rows.get(0).item))
+                &&!waiting.rows.get(0).canSend,"code visible before slow attendance request returns");
+        e.tick();f.atCounts=null;verify(e.rows.get(0).waiting&&"0358".equals(e.displayCode(e.rows.get(0).item)),"code during wait");
+        f.attendance[0]=8;e.tick();
+        verify(f.submissions==1&&"0358".equals(e.displayCode(e.rows.get(0).item)),"code on submitted card");
+        f.live(row(11,1).put("status","on_call_fine"));e.tick();
+        verify(!e.rows.get(0).canSend&&"0358".equals(e.displayCode(e.rows.get(0).item)),"visible on confirmed card");
+        f.live(row(11,1));e.tick();
+        verify(f.submissions==1&&!e.rows.get(0).canSend&&!f.log.toString().contains("0358"),"no replay or digits in events");
+        f.live(row(11,1).put("is_expired",true).put("status","on_call_fine"));e.tick();
+        verify(e.rows.isEmpty()&&e.displayCode(first)==null,"expired confirmed rollcall purges cache");
+        f=new Fake();f.live(row(11,1));e=f.make("0",true,0);f.cache.receive(start("0003"),f.now);e.tick();
+        f.cache.clear();
+        verify(e.displayCode(first)==null,"pause clears digits");
+        Engine resumed=f.make("0",true,0);
+        resumed.attempted.addAll(e.attempted);
+        f.cache.receive(start("0003"),f.now);resumed.tick();
+        verify(f.submissions==1&&resumed.rows.get(0).canSend,"no duplicate auto submission on resume");
+        f.live(row(14,1));f.cache.receive(start("1234").replace("11","14"),f.now);resumed.tick();
+        verify(f.submissions==2,"next rollcall still works on resume");
+    }
 
     // Application interceptors return local fixtures. No network or school account is involved.
     static void httpFixtures()throws Exception{
@@ -179,7 +225,7 @@ public class Check {
     }
 
     public static void main(String[] args)throws Exception{
-        checkRules();cases();httpFixtures();
+        checkRules();cases();visibleCodes();httpFixtures();
         System.out.println("Passed "+checks+" offline checks.");
     }
 }

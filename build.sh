@@ -18,7 +18,7 @@ CP=$(IFS=:; echo "${L[*]}")
 # AGP supplies the application ID from build.gradle. Set it explicitly for direct aapt2 builds.
 sed 's/<manifest /<manifest package="app.kedian.mobile" /' "$S/AndroidManifest.xml" >"$D/AndroidManifest.xml"
 "$B/aapt2" compile --dir "$S/res" -o "$D/res.zip"
-"$B/aapt2" link -o "$D/base.apk" --manifest "$D/AndroidManifest.xml" -I "$JAR" --min-sdk-version 26 --target-sdk-version 35 --version-code 1 --version-name 1.0.0 -A "$S/assets" --java "$D/gen" "$D/res.zip"
+"$B/aapt2" link -o "$D/base.apk" --manifest "$D/AndroidManifest.xml" -I "$JAR" --min-sdk-version 26 --target-sdk-version 35 --version-code 2 --version-name 1.1.0 -A "$S/assets" --java "$D/gen" "$D/res.zip"
 mapfile -t SRC < <(find "$S/java" "$D/gen" -name '*.java' |sort)
 java build-tools/Compile.java -source 8 -target 8 -Xlint:-options -encoding UTF-8 -g:source,lines -cp "$JAR:$CP" -d "$D/compiled" "${SRC[@]}"
 if [[ -f tests/Check.java ]]; then

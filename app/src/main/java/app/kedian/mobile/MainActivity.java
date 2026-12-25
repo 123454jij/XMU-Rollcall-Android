@@ -24,6 +24,8 @@ public final class MainActivity extends Ui {
     private Store store;
     private int tab;
     private TextView timer,pushLine;
+    private final List<CodeLine> numbers=new ArrayList<>();
+    private boolean launching;
     private boolean visible;
     private long last;
     private final Handler h=new Handler(Looper.getMainLooper());
@@ -53,23 +55,31 @@ public final class MainActivity extends Ui {
     @Override protected void onResume(){
         super.onResume();visible=true;render(false);h.removeCallbacks(update);h.post(update);
     }
-    @Override protected void onPause(){visible=false;h.removeCallbacks(update);super.onPause();}
+    @Override protected void onPause(){
+        visible=false;h.removeCallbacks(update);
+        for(CodeLine line:numbers)line.refresh(null);
+        super.onPause();
+    }
     @Override protected void onDestroy(){io.shutdownNow();super.onDestroy();}
     @Override protected void onNewIntent(Intent intent){super.onNewIntent(intent);tab=0;render(true);}
     @Override public void onBackPressed(){if(tab!=0){tab=0;render(true);}else super.onBackPressed();}
     String format(long time,String pattern){return new SimpleDateFormat(pattern,Locale.CHINA).format(new Date(time));}
+    String durationText(long elapsed){
+        long seconds=elapsed/1000;
+        return String.format(Locale.CHINA,"%02d:%02d:%02d",seconds/3600,seconds/60%60,seconds%60);
+    }
     void clock(){
         WatchService s=WatchService.running;
         if(s!=null && timer!=null){
-            long seconds=(s.now()-s.start)/1000;
-            timer.setText(String.format(Locale.CHINA,"%02d:%02d:%02d",seconds/3600,seconds/60%60,seconds%60));
+            timer.setText(durationText(s.now()-s.start));
             if(pushLine!=null)pushLine.setText("数字推送"+(s.push==null?"准备中":s.push.status)+"   ·   已检查 "+s.polls+" 次");
         }
+        for(CodeLine line:numbers)line.refresh(visible?s:null);
     }
     void render(boolean reset){
         if(isFinishing()||isDestroyed())return;
         int offset=reset?0:scroll.getScrollY();
-        last=WatchService.revision;body.removeAllViews();nav.removeAllViews();timer=null;pushLine=null;
+        last=WatchService.revision;body.removeAllViews();nav.removeAllViews();timer=null;pushLine=null;numbers.clear();
         int width=getResources().getConfiguration().screenWidthDp;
         int inset=Math.max(width<360?15:20,(width-565)/2);
         body.setPadding(dp(inset),dp(16),dp(inset),dp(26));
@@ -129,6 +139,7 @@ public final class MainActivity extends Ui {
     void home(){
         top("课点签到");
         Store.Account a=store.current();WatchService s=WatchService.running;
+        WatchService.Paused paused=WatchService.pausedFor(a);
         FrameLayout hero=put(body,new FrameLayout(this));
         GradientDrawable gradient=new GradientDrawable(GradientDrawable.Orientation.TL_BR,new int[]{0xff102f37,0xff075151,0xff087865});
         gradient.setCornerRadius(dp(24));hero.setBackground(gradient);hero.setClipToOutline(true);
@@ -138,23 +149,40 @@ public final class MainActivity extends Ui {
         hero.addView(artwork(),ap);
         LinearLayout data=col();hero.addView(data,new FrameLayout.LayoutParams(M,W));pad(data,20,20);
         LinearLayout eyebrow=put(data,line());
-        View lamp=put(eyebrow,new View(this),7,7);lamp.setBackground(shape(s==null?0xffa7c9c9:0xff88ffb8,10));space(eyebrow,7);
-        put(eyebrow,label(s!=null?"监控中":a==null?"厦门大学  /  TronClass":"监控已停止",12,0xffcde4df,true),W,W);
+        View lamp=put(eyebrow,new View(this),7,7);lamp.setBackground(shape(paused!=null?0xffffcc79:s==null?0xffa7c9c9:0xff88ffb8,10));space(eyebrow,7);
+        put(eyebrow,label(s!=null?"监控中":paused!=null?"监控已暂停":a==null?"厦门大学  /  TronClass":"监控已停止",12,0xffcde4df,true),W,W);
         space(data,16);
-        timer=put(data,label(s==null?(a==null?"连接教学平台":"准备就绪"):"00:00:00",s==null?24:28,WHITE,true));
+        String display=paused!=null?durationText(paused.elapsed):s!=null?"00:00:00":a==null?"连接教学平台":"准备就绪";
+        timer=put(data,label(display,s==null&&paused==null?24:28,WHITE,true));
         space(data,7);
-        String desc=s==null?(a==null?"登录后可开启课堂签到监控":"每 "+store.num("interval",60)+" 秒检查一次"):s.status;
+        String desc=paused!=null?"已检查 "+paused.polls+" 次 · 暂停期间不接收推送":s!=null?s.status:
+            a==null?"登录后可开启课堂签到监控":"每 "+store.num("interval",60)+" 秒检查一次";
         TextView sub=put(data,txt(desc,13,0xffc8e4e2));sub.setMaxWidth(dp(222));sub.setMaxLines(2);
         space(data,23);
         LinearLayout buttons=put(data,line());
         LinearLayout main=put(buttons,line(),0,W,1);pad(main,10,13);main.setGravity(Gravity.CENTER);
-        put(main,label(s==null?(a==null?"登录厦大账号":"开始监控"):"停止监控",16,0xff073c37,true),W,W);
+        String action=s!=null?"暂停监控":paused!=null?"继续监控":a==null?"登录厦大账号":"开始监控";
+        put(main,label(action,16,0xff073c37,true),W,W);
+        main.setContentDescription(action);
         if(s==null){space(main,7);put(main,icon("next",0xff073c37),18,18);}
-        click(main,0xffbdffdf,15,()->{if(s!=null)stopWatch();else if(a==null)login();else startWatch();});
+        click(main,0xffbdffdf,15,()->{
+            if(s!=null){launching=false;s.pauseWatch();render(true);}
+            else if(a==null)login();
+            else if(paused!=null){if(WatchService.pausedFor(store.current())==paused)prepare();}
+            else startWatch();
+        });
         if(s!=null){
             space(buttons,10);
             TextView now=put(buttons,btn("立即检查",WHITE,0x28ffffff,()->{s.wake();toast("已请求检查");}),W,W);
             now.setMinHeight(dp(48));space(data,13);pushLine=put(data,txt("",12,0xffd9f4ec));
+        }else if(paused!=null){
+            space(buttons,10);
+            put(buttons,btn("结束监控",WHITE,0x28ffffff,()->{
+                if(WatchService.pausedFor(store.current())!=paused||launching)return;
+                WatchService.resetSession();
+                store.log(a.id,"监控结束","本次共检查 "+paused.polls+" 次",0);
+                render(true);
+            }),W,W).setMinHeight(dp(48));
         }
         if(s==null && a!=null && !WatchService.lastNote.isEmpty()&&!"监控已停止".equals(WatchService.lastNote)){
             space(body,10);
@@ -176,10 +204,34 @@ public final class MainActivity extends Ui {
             put(note,txt("非官方客户端 · 登录会话仅在本机加密保存",12,SUB),0,W,1);
         }
     }
+    // Read the current push value at display time. A stop event and cache
+    // expiry can both precede the next successful HTTP poll.
+    private final class CodeLine {
+        final WatchService owner;
+        final Rules.Item item;
+        final LinearLayout strip;
+        final TextView digits;
+        CodeLine(LinearLayout box,WatchService service,Rules.Item it){
+            owner=service;item=it;
+            strip=put(box,line());strip.setBackground(shape(TINT,13));pad(strip,14,10);
+            ((LinearLayout.LayoutParams)strip.getLayoutParams()).topMargin=dp(11);
+            put(strip,label("签到码",14,TEAL,true),0,W,1);
+            digits=put(strip,label("",29,TEAL,true),W,W);
+            digits.setLetterSpacing(0.12f);digits.setSaveEnabled(false);
+            strip.setVisibility(View.GONE);
+        }
+        void refresh(WatchService service){
+            String code=service==owner?owner.engine.displayCode(item):null;
+            String text=code==null?"":code;
+            if(!TextUtils.equals(text,digits.getText()))digits.setText(text);
+            strip.setVisibility(code==null?View.GONE:View.VISIBLE);
+        }
+    }
     void task(WatchService s,Engine.Row row){
         Rules.Item it=row.item;
         space(body,13);LinearLayout box=card();pad(box,16,16);
         put(box,label(it.type(),12,TEAL,true));space(box,6);put(box,label(it.title,18,INK,true));
+        if(it.kind==Rules.NUMBER)numbers.add(new CodeLine(box,s,it));
         space(box,7);put(box,txt(row.status,14,SUB));
         if(!row.canSend)return;
         space(box,13);LinearLayout buttons=put(box,line());
@@ -228,12 +280,12 @@ public final class MainActivity extends Ui {
         entry(modes,"clock","自动提交前",null,Rules.waitLabel(waitValue()),this::waitPref);
         heading("关于",null,null);LinearLayout about=card();
         entry(about,"lock","隐私与使用说明",null,null,this::privacy);
-        entry(about,"info","开源许可",null,"1.0.0",this::licenses);
+        entry(about,"info","开源许可",null,"1.1.0",this::licenses);
     }
 
     boolean idle(){
-        if(WatchService.running==null)return true;
-        toast("请先在首页停止监控");return false;
+        if(WatchService.running==null&&!launching)return true;
+        toast("请先在首页暂停监控");return false;
     }
     void login(){
         if(!idle())return;
@@ -242,7 +294,7 @@ public final class MainActivity extends Ui {
     @Override protected void onActivityResult(int code,int result,Intent data){
         super.onActivityResult(code,result,data);
         if(code==202 && result==RESULT_OK){
-            WatchService.lastNote="";
+            WatchService.resetSession();
             tab=0;render(true);
         }
     }
@@ -260,9 +312,10 @@ public final class MainActivity extends Ui {
             if(index==users.size()){login();return;}
             Store.Account a=users.get(index);
             choose(a.name,new String[]{"切换到此账号","重新登录","从本机移除"},i->{
-                if(i==0){store.set("now",a.id);WatchService.lastNote="";tab=0;render(true);}
+                if(i==0){if(!a.id.equals(store.str("now","")))WatchService.resetSession();store.set("now",a.id);tab=0;render(true);}
                 else if(i==1)login();
                 else ask("移除 "+a.name+"？","本机保存的登录会话和该账号的监控记录会一并删除。","移除",()->{
+                    if(WatchService.pausedFor(a)!=null)WatchService.resetSession();
                     store.remove(a.id);WatchService.lastNote="";getSystemService(NotificationManager.class).cancelAll();render(true);
                 });
             });
@@ -418,7 +471,7 @@ public final class MainActivity extends Ui {
         if(!idle())return;
         String number=store.yes("number",true)?"推送后自动提交":"仅提醒";
         String summary="当前账号　"+store.current().name+"\n数字签到　"+number+"\n雷达签到　"+radarName()+"\n提交条件　"+Rules.waitLabel(waitValue())+
-            "\n\n仅在本人到课时使用。启动后会在通知栏显示运行状态，可随时停止。";
+            "\n\n仅在本人到课时使用。可在首页或通知栏暂停监控。";
         ask("开始本次监控？",summary,"开始",()->{
             if(Build.VERSION.SDK_INT>=33 && checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS)!=PackageManager.PERMISSION_GRANTED)
                 requestPermissions(new String[]{Manifest.permission.POST_NOTIFICATIONS},103);
@@ -430,14 +483,14 @@ public final class MainActivity extends Ui {
         launch();
     }
     void launch(){
+        if(launching||WatchService.running!=null)return;
         try{
-            startForegroundService(new Intent(this,WatchService.class));
-            h.postDelayed(()->{if(visible)render(false);},450);
+            Intent watch=new Intent(this,WatchService.class);
+            if(WatchService.pausedFor(store.current())!=null)watch.setAction(WatchService.RESUME);
+            startForegroundService(watch);
+            launching=true;
+            h.postDelayed(()->{launching=false;if(visible)render(false);},450);
         }catch(RuntimeException e){toast("启动失败，请回到应用前台后重试");}
-    }
-    void stopWatch(){
-        WatchService s=WatchService.running;if(s!=null)s.finishWatch("监控已停止",false);
-        render(true);
     }
     @Override public void onRequestPermissionsResult(int code,String[] names,int[] result){
         super.onRequestPermissionsResult(code,names,result);
@@ -452,7 +505,7 @@ public final class MainActivity extends Ui {
         }
     }
     void privacy(){
-        info("隐私与使用说明","课点签到是个人移植的非官方客户端，请遵守课堂考勤要求。每次只监控一个账号。\n\n通过厦大网页完成认证，应用不读取密码。会话、已存位置、设置及记录由本机 Android 密钥库加密保存。移除账号会删除对应会话和记录，共用的已存位置请在设置中单独删除。\n\n数字签到需提前开始监控，错过推送时可以手动输入。等待策略只统计平台返回的人数，5 秒检查一次，每轮最多 5 分钟。二维码需在校方应用中扫码。\n\n手机定位仅在主动获取位置或已开启自动定位的雷达签到中使用。签到信息直接发往厦大教学平台。请以平台最终记录为准。系统可能因省电或后台时长限制停止监控。");
+        info("隐私与使用说明","课点签到是个人移植的非官方客户端，请遵守课堂考勤要求。每次只监控一个账号。\n\n通过厦大网页完成认证，应用不读取密码。会话、已存位置、设置及记录由本机 Android 密钥库加密保存。移除账号会删除对应会话和记录，共用的已存位置请在设置中单独删除。\n\n数字签到需提前开始监控。收到的四位签到码仅在对应课程卡片上显示，不写入记录或通知。暂停会断开推送并清除数字码，错过推送时可手动输入。等待策略只统计平台返回的人数，5 秒检查一次，每轮最多 5 分钟。二维码需在校方应用中扫码。\n\n手机定位仅在主动获取位置或已开启自动定位的雷达签到中使用。签到信息直接发往厦大教学平台。请以平台最终记录为准。系统可能因省电或后台时长限制停止监控。");
     }
     void licenses(){
         StringBuilder text=new StringBuilder();

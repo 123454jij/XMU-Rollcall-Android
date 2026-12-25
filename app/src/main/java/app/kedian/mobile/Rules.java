@@ -82,6 +82,7 @@ final class Rules {
         }
         private final LinkedHashMap<String,Key> keys=new LinkedHashMap<>();
         private final LinkedHashMap<String,Long> closed=new LinkedHashMap<>();
+        synchronized void clear(){keys.clear();closed.clear();}
         private void prune(long now){
             keys.values().removeIf(k->k.until<=now);
             closed.values().removeIf(until->until<=now);

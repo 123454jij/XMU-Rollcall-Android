@@ -1,4 +1,4 @@
-课点签到 1.0.0 · 非官方 Android 移植版
+课点签到 1.1.0 · 非官方 Android 移植版
 上游 https://github.com/alkali210/XMU-Rollcall-Bot
 版本 97e708b7b649d287587ab4e3ef882fc0853a3a24
 上游与数字推送协议的 MIT 许可见 LICENSE、THIRD_PARTY_LICENSES。
