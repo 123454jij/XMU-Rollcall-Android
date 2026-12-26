@@ -8,7 +8,7 @@ mkdir -p "$D/runner"/{classes,dex}
 cat > "$D/runner/AndroidManifest.xml" <<'XML'
 <manifest xmlns:android="http://schemas.android.com/apk/res/android" package="app.kedian.mobile.probes">
     <application android:label="Kedian checks" android:allowBackup="false"/>
-    <instrumentation android:name="app.kedian.mobile.DeviceChecks" android:targetPackage="app.kedian.mobile"/>
+    <instrumentation android:name="app.kedian.mobile.DeviceChecks" android:targetPackage="app.kedian.campus"/>
 </manifest>
 XML
 "$B/aapt2" link -o "$D/runner/test.apk" --manifest "$D/runner/AndroidManifest.xml" -I "$JAR" --min-sdk-version 26 --target-sdk-version 35

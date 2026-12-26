@@ -55,7 +55,7 @@ public class Check {
         public void event(String s,String msg,int level){log.add(s+" "+msg);}
         public JSONObject locate(){return emptyLocation?null:spot;}
         Engine make(String wait,boolean auto,int radar){
-            return new Engine(this,cache,this,"device",wait,auto,radar,new JSONArray().put(spot).put(Store.obj("lat",24.4,"lon",118.1)));
+            return new Engine(this,cache,this,"device",wait,auto,radar,Store.obj("71",Store.obj("lat",24.4,"lon",118.1),"70",spot));
         }
     }
     static void checkRules()throws Exception{
@@ -110,9 +110,9 @@ public class Check {
         verify(f.submissions==0&&!e.rows.get(0).waiting,"wait timeout");
         e.tick();e.request(new Engine.Action(f.live.get(0),true,null,null));e.tick();
         verify(f.submissions==1&&f.point==spot,"skip wait");
-        f=new Fake(); f.live(row(11,2));f.emptyLocation=true;e=f.make("0",true,1);e.tick();verify(f.submissions==0&&e.rows.get(0).canSend,"no fix");
+        f=new Fake(); f.live(row(11,2));f.emptyLocation=true;e=f.make("0",true,1);e.tick();verify(f.submissions==0&&!e.rows.get(0).canSend&&e.rows.get(0).status.contains(Engine.HANDOFF),"no fix");
         f=new Fake();f.live(row(11,2));e=f.make("0",true,2);f.fail=422;e.tick();f.fail=0;e.tick();e.tick();
-        verify(f.submissions==2&&f.point.optDouble("lat")==24.4,"saved list");
+        verify(f.submissions==1&&f.point.optDouble("lat")==24.3&&!e.rows.get(0).canSend,"one matched room, no fallback");
         f=new Fake();f.live(row(11,1));e=f.make("0",true,0);f.cache.receive(start("0000"),99);f.loseResponse=true;
         try{e.tick();throw new AssertionError();}catch(IOException ok){checks++;}
         f.loseResponse=false;e.tick();verify(f.submissions==1&&e.rows.get(0).canSend,"uncertain result");
@@ -213,6 +213,7 @@ public class Check {
             &&"0038".equals(new JSONObject(text(a)).getString("numberCode")),"number payload");
         verify(b.url().encodedPath().equals("/api/rollcall/12/answer")&&b.method().equals("PUT")
             &&24.3==new JSONObject(text(b)).getDouble("latitude")&&new JSONObject(text(b)).isNull("heading"),"position payload");
+        verify(b.body().isOneShot(),"transport must not replay a radar request");
         verify(!text(b).contains("access_token")&&!text(b).contains("numberCode"),"payload isolation");
         try{client.get("/auth");throw new AssertionError();}catch(Api.Problem e){verify(e.auth&&e.status==302,"no redirects");}
         try{client.get("/form");throw new AssertionError();}catch(Api.Problem e){verify(e.auth,"html login");}
@@ -224,8 +225,115 @@ public class Check {
         okio.Buffer buf=new okio.Buffer();r.body().writeTo(buf);return buf.readUtf8();
     }
 
+    static void historyCases()throws Exception{
+        verify(!new Rules.Item(row(71,2).put("rollcall_status","on_leave")).pending,"conflicting live status prevents submission");
+        verify(new Rules.Item(row(72,1).put("status","on_call_arrive_late")).signed,"late is already resolved");
+        verify(Attendance.term("2026-2027学年 第一学期")==20261&&Attendance.term("2026-2")==20262,"term codes");
+        verify(Attendance.time(Store.obj("created_at","2026-12-24 08:00:00"))==
+            Attendance.time(Store.obj("rollcall_time","2026-12-24T00:00:00Z")),"China time");
+        verify(Attendance.time(Store.obj("time",1234567890))==1234567890000L,"second timestamp");
+        List<JSONObject> catalog=Attendance.courses(Store.obj("data",Store.obj("courses",new JSONArray()
+            .put(Store.obj("id",12,"name","同名课","semester_code","2022-1"))
+            .put(Store.obj("id",13,"name","同名课","semester",Store.obj("is_current",true)))
+            .put(Store.obj("id",13,"name","同名课","is_current_semester",true))
+            .put(Store.obj("id",14,"name","非学生","role","teacher"))
+            .put(Store.obj("id","../15","name","错误课程")))));
+        verify(catalog.size()==2&&catalog.get(0).getString("cid").equals("13"),"same name, distinct courses and current first");
+        JSONObject course=catalog.get(0);
+        JSONObject profile=Store.obj("id",91,"user_no","S1");
+        JSONObject details=Store.obj("data",Store.obj("number_code","0012","student_rollcalls",new JSONArray()
+            .put(Store.obj("user_no","S2","status","absent"))
+            .put(Store.obj("user_no","S1","rollcall_status","on_call_fine"))
+            .put(Store.obj("user_no","S3","status","on_call_arrive_late"))));
+        JSONObject raw=Store.obj("id",17,"rollcall_type","number","rollcall_time","2026-05-04T10:20:00+08:00");
+        JSONObject digit=Attendance.record(course,raw);
+        Attendance.detail(digit,details,profile);
+        verify("已签".equals(digit.getString("status"))&&digit.getString("code").equals("0012"),"own verdict and leading zero");
+        verify(digit.getInt("signed")==2&&digit.getInt("total")==3,"aggregate includes late");
+        verify(!digit.toString().contains("S1")&&!digit.toString().contains("S2")&&!digit.toString().contains("user_no"),"no roster retained");
+        verify(Attendance.record(course,Store.obj("course_id",12,"id",17))==null,"foreign course ignored");
+        JSONObject other=Attendance.record(course,raw);
+        Attendance.detail(other,details,Store.obj("id",100,"username","S9"));
+        verify("待核实".equals(other.optString("status")),"unknown is never absent");
+        JSONObject past=Attendance.record(course,raw);
+        Attendance.detail(past,details,Store.obj("id",92,"username","S2"));
+        verify("缺勤".equals(past.optString("status")),"explicit absence");
+        JSONObject open=Attendance.record(course,raw.put("is_expired",false));
+        Attendance.detail(open,details,Store.obj("id",92,"username","S2"));
+        verify("待签到".equals(open.optString("status")),"open task not absent");
+        verify(Attendance.verdict(Store.obj("status","on_leave")).equals("请假")&&
+               Attendance.verdict(Store.obj("status","on_call","rollcall_status","on_call_arrive_late")).equals("迟到"),"late and leave");
+        verify(Attendance.verdict(Store.obj("status","absent","rollcall_status","on_call")).equals("待核实"),"conflict");
+        JSONObject qr=Attendance.record(catalog.get(1),Store.obj("id",17,"is_qrcode",true,"time",1000000000));
+        Attendance.detail(qr,details,profile);
+        verify(!qr.has("code")&&qr.optInt("kind")==Rules.QR,"QR has no digits");
+        JSONObject next=Attendance.record(course,raw);
+        JSONArray log=Attendance.combine(new JSONArray().put(digit),Arrays.asList(next,qr));
+        verify(log.length()==2&&"13/17".equals(Attendance.key(log.getJSONObject(0))),"merge and sort by composite key");
+        verify(log.getJSONObject(0).optString("code").equals("0012")&&log.getJSONObject(0).optString("status").equals("已签"),"partial sync keeps push and verified state");
+        List<JSONObject> bulk=new ArrayList<>();
+        for(int i=1;i<=126;i++)bulk.add(Attendance.record(course,Store.obj("id",i,"time",1000000000+i)));
+        JSONArray bounded=Attendance.combine(new JSONArray(),bulk);
+        verify(bounded.length()==120&&"126".equals(bounded.getJSONObject(0).getString("rid")),"bounded cache");
+    }
+    static void syncCases()throws Exception{
+        List<String> seen=new ArrayList<>();
+        Api client=new Api("sid=fixture"){
+            @Override JSONObject get(String path)throws IOException,JSONException{
+                seen.add(path);
+                if(path.equals("/api/my-courses?per_page=1000"))return Store.obj("data",new JSONArray()
+                    .put(Store.obj("id",80,"name","课甲","is_current_semester",true))
+                    .put(Store.obj("id",81,"name","课乙","is_current_semester",true)));
+                if(path.equals("/api/course/81/student/91/rollcalls?page=1&page_size=100"))throw new Api.Problem(403,0);
+                if(path.equals("/api/course/80/student/91/rollcalls?page=1&page_size=100")){
+                    JSONArray entries=new JSONArray();
+                    for(int i=11;i<=22;i++)entries.put(Store.obj("rollcall_id",i,"time",1000000000+i,"is_number",true));
+                    return Store.obj("data",Store.obj("rollcalls",entries));
+                }
+                if(path.startsWith("/api/rollcall/")&&path.endsWith("/student_rollcalls"))return Store.obj("number_code","0004",
+                    "student_rollcalls",new JSONArray().put(Store.obj("user_id",91,"rollcall_status","absent")));
+                throw new AssertionError(path);
+            }
+        };
+        SchoolSync.Result batch=new SchoolSync.Result();
+        batch.courses=SchoolSync.loadCourses(client);
+        SchoolSync.collect(client,batch,Store.obj("id",91));
+        verify(batch.partial&&batch.hasHistory&&batch.rows.size()==10,"course access failure preserves other results");
+        verify(seen.size()==13&&!seen.contains("/api/rollcall/12/student_rollcalls"),"only ten recent details");
+        verify(batch.rows.get(0).optString("rid").equals("22")&&batch.rows.get(0).optString("code").equals("0004"),"ordered history");
+        verify(batch.rows.get(0).optString("status").equals("缺勤"),"id-only match");
+        Api limited=new Api("sid=fixture"){
+            @Override JSONObject get(String path)throws IOException{throw new Api.Problem(429,25);}
+        };
+        try{SchoolSync.loadCourses(limited);throw new AssertionError("rate limit ignored");}catch(Api.Problem p){verify(p.status==429,"stop on rate limits");}
+        client.close();limited.close();
+    }
+    static void radarCases()throws Exception{
+        Fake f=new Fake();f.live(row(71,2).put("course_id",72));
+        Engine e=f.make("0",true,2);e.tick();e.tick();
+        verify(f.submissions==0&&e.rows.get(0).status.contains(Engine.HANDOFF),"missing classroom");
+        f=new Fake();f.live(row(72,2).put("course_id",71));e=f.make("0",true,2);e.tick();
+        verify(f.submissions==0&&e.rows.get(0).status.contains("不符"),"never substitute another course");
+        verify(!Engine.nearby(spot,null)&&!Engine.nearby(spot,Store.obj("lat",Double.MAX_VALUE,"lon",0)),"invalid fix");
+        verify(Engine.nearby(spot,Store.obj("lat",24.3002,"lon",118,"accuracy",35)),"room fits within accuracy");
+        for(int status:new int[]{400,401,403,422,429,500,503,0}){
+            f=new Fake();f.live(row(77,2));f.fail=status;f.loseResponse=status==0;e=f.make("0",true,2);
+            try{e.tick();}catch(IOException expected){}
+            f.fail=0;f.loseResponse=false;
+            e.request(new Engine.Action(f.live.get(0),false,null,spot));e.tick();e.tick();
+            verify(f.submissions==1&&!e.rows.get(0).canSend,"single radar PUT, status "+status);
+            verify(f.log.stream().filter(x->x.contains(Engine.HANDOFF)).count()==1,"one manual warning "+status);
+            Engine resumed=f.make("0",true,2);resumed.attempted.addAll(e.attempted);resumed.tick();
+            verify(f.submissions==1,"no resume replay "+status);
+        }
+        f=new Fake();f.live(row(89,2));e=f.make("0",true,2);e.tick();
+        f.live(row(89,2).put("status","on_call_fine"));e.tick();
+        verify(f.submissions==1&&f.log.stream().noneMatch(x->x.contains(Engine.HANDOFF)),"confirmed radar");
+        f=new Fake();f.live(row(90,2));e=f.make("0",true,2);e.tick();e.tick();e.tick();
+        verify(f.submissions==1&&e.rows.get(0).status.contains(Engine.HANDOFF),"accepted without confirmation asks to verify");
+    }
     public static void main(String[] args)throws Exception{
-        checkRules();cases();visibleCodes();httpFixtures();
+        checkRules();cases();visibleCodes();httpFixtures();historyCases();syncCases();radarCases();
         System.out.println("Passed "+checks+" offline checks.");
     }
 }

@@ -79,10 +79,19 @@ public class UiFlowTest {
         }
         fail(name);
     }
-    @Before public void init(){
+    @Before public void init()throws Exception{
+        WatchService.resetSession();
+        Store.instance=null;
+        RuntimeEnvironment.getApplication().getSharedPreferences("vault",Context.MODE_PRIVATE).edit().clear().commit();
         WatchService.clients=cookie->mock=new ApiFixture(cookie);
         vault=Store.get(RuntimeEnvironment.getApplication());
+        if(vault.readError){
+            // A test-only AES key exercises storage without an Android Keystore provider on the JVM.
+            java.lang.reflect.Field key=Store.class.getDeclaredField("key");key.setAccessible(true);
+            key.set(vault,javax.crypto.KeyGenerator.getInstance("AES").generateKey());vault.readError=false;
+        }
         vault.storeUser("911","测试账号","sid=fixture","0");
+        assertFalse(vault.writeError);
         app=Robolectric.buildActivity(MainActivity.class).setup();
         home=app.get();
         advance(100);
@@ -114,7 +123,8 @@ public class UiFlowTest {
         eventually("digits",()->sees("签到码")&&sees("0031")&&mock.answers==1);
         assertEquals("0031",mock.code);mock.known=true;s.wake();
         eventually("confirmed",()->sees("0031")&&sees("已签到"));
-        assertFalse(vault.history().toString().contains("0031"));
+        assertTrue(vault.history().toString().contains("0031"));
+        assertEquals(1,vault.history().size());
         pause(s,false);
         WatchService.Paused saved=WatchService.pausedFor(vault.current());assertNotNull(saved);
         advance(120000);WatchService s2=start(true);
@@ -155,10 +165,111 @@ public class UiFlowTest {
         assertNull(WatchService.running);
         assertTrue(sees("开始监控"));assertFalse(home.isFinishing());
     }
+    @Test public void historyShowsOnlyClassesAndTheirCodes()throws Exception{
+        assertTrue(sees("数字签到必须在老师发起前开启监控"));
+        WatchService s=start(false);code(s,"0031");
+        eventually("saved push",()->vault.history().toString().contains("0031")&&mock.answers==1);
+        mock.known=true;s.wake();
+        eventually("confirmed",()->sees("已签到"));
+        pause(s,false);tap("结束监控");
+        Store.Account a=vault.current();
+        assertEquals(1,vault.history().size());
+        JSONObject row=vault.history().get(0);
+        assertEquals("已签",row.getString("status"));
+        assertFalse(vault.history().toString().contains("监控"));
+        assertTrue(vault.note(a,new Rules.Item(Store.obj("course_id",71,"rollcall_id",12,"course_title","另一门课",
+                "is_expired",true,"status","absent","rollcall_time","2026-01-05T10:12:00+08:00")),null,Attendance.ABSENT));
+        vault.syncHistory(a,Collections.emptyList(),true);
+        tap("记录");advance(500);
+        assertTrue(sees("签到记录"));assertTrue(sees("签到码  0031"));assertTrue(sees("另一门课"));
+        assertFalse(sees("暂停监控"));assertFalse(sees("结束监控"));
+        tap("缺勤");assertTrue(sees("另一门课"));assertFalse(sees("签到码  0031"));
+        tap("数字码");assertFalse(sees("另一门课"));assertTrue(sees("签到码  0031"));
+        tap("首页");assertFalse(sees("签到码  0031"));
+    }
+    @Test public void coursePositionAndAccountIsolation()throws Exception{
+        Store.Account a=vault.current();
+        List<JSONObject> courses=Attendance.courses(Store.obj("courses",new JSONArray()
+            .put(Store.obj("id",70,"name","微积分 I-1","is_current_semester",true))
+            .put(Store.obj("id",71,"name","大学英语 A1","is_current_semester",true))));
+        assertTrue(vault.syncCourses(a,courses));
+        assertTrue(vault.room(a,"70",Store.obj("name","教室甲","lat",24.501,"lon",118.101)));
+        assertTrue(vault.room(a,"71",Store.obj("name","教室乙","lat",24.601,"lon",118.201)));
+        home.places();advance(1200);
+        assertTrue(sees("课程位置")&&sees("微积分 I-1")&&sees("大学英语 A1"));
+        assertEquals(2,vault.rooms().length());
+        assertEquals("教室乙",vault.rooms().getJSONObject("71").getString("name"));
+        assertFalse(vault.room(a,"72",Store.obj("lat",24.501,"lon",118.101)));
+        vault.room(a,"70",Store.obj("name","调课教室","lat",24.601,"lon",118.103));
+        assertEquals("调课教室",vault.rooms().getJSONObject("70").getString("name"));
+        vault.set("radarMode911",2);assertTrue(vault.claimRadar(a,"70/11"));assertFalse(vault.claimRadar(a,"70/11"));
+        String raw=RuntimeEnvironment.getApplication().getSharedPreferences("vault",Context.MODE_PRIVATE).getAll().toString();
+        assertTrue(raw.contains("body")&&!raw.contains("教室乙")&&!raw.contains("118.201")&&!raw.contains("sid=fixture"));
+        vault.storeUser("912","第二账号","sid=second","0");
+        assertEquals(0,vault.radarMode());assertEquals(0,vault.rooms().length());assertTrue(vault.courses().isEmpty());
+        assertFalse(vault.syncCourses(a,courses));
+        assertFalse(vault.radarUsed(vault.current(),"70/11"));
+        vault.set("now","911");assertEquals(2,vault.radarMode());assertTrue(vault.radarUsed(a,"70/11"));
+        vault.clearHistory(a);assertTrue(vault.radarUsed(a,"70/11"));
+        vault.room(a,"70",null);assertEquals(1,vault.rooms().length());
+        vault.room(a,"71",null);assertEquals(0,vault.rooms().length());assertEquals(0,vault.radarMode());
+        vault.remove("911");vault.storeUser("911","重新添加","sid=again","0");
+        assertFalse(vault.radarUsed(a,"70/11"));assertTrue(vault.courses().isEmpty());
+    }
+    @Test public void refreshShowsPlatformStatusWithNoMonitor()throws Exception{
+        AtomicInteger requests=new AtomicInteger();
+        WatchService.clients=cookie->new ApiFixture(cookie){
+            @Override JSONObject get(String path){
+                requests.incrementAndGet();
+                if(path.startsWith("/api/my-courses?"))return Store.obj("courses",new JSONArray().put(Store.obj("id",70,"name","课堂 A")));
+                if(path.startsWith("/api/course/70/student/911/rollcalls"))return Store.obj("rollcalls",new JSONArray().put(
+                    Store.obj("id",11,"is_number",true,"is_expired",true,"rollcall_time","2026-10-05T14:20:00")));
+                if(path.equals("/api/rollcall/11/student_rollcalls"))return Store.obj("number_code","0057","student_rollcalls",new JSONArray()
+                    .put(Store.obj("user_id",911,"rollcall_status","absent"))
+                    .put(Store.obj("user_id",101,"rollcall_status","on_call")));
+                throw new AssertionError(path);
+            }
+        };
+        tap("记录");
+        eventually("synced platform record",()->!SchoolSync.running()&&sees("签到码  0057"));
+        assertTrue("course name",sees("课堂 A"));
+        assertTrue("class count",sees("1 / 2 人"));
+        assertTrue("summary uses the same snapshot",sees("共 1 次  ·  缺勤 1 次"));
+        assertTrue(sees("10-05 14:20 · 数字签到")||sees("26-10-05 14:20 · 数字签到"));
+        assertEquals(3,requests.get());assertNull(WatchService.running);
+        tap("雷达坐标  ›");assertTrue(sees("课堂 A"));assertEquals(3,requests.get());
+        tap("‹  返回");assertTrue(sees("签到记录"));assertEquals(3,requests.get());
+    }
+    @Test public void fastPushAndRemovedCourse()throws Exception{
+        Store.Account a=vault.current();
+        vault.syncCourses(a,Attendance.courses(Store.obj("courses",new JSONArray().put(Store.obj("id",70,"name","短时签到课")))));
+        vault.set("number",false);
+        WatchService s=start(false);
+        String event=packet("number_rollcall_start","0012").replace("\"rollcall_id\":11","\"rollcall_id\":99");
+        assertTrue(s.push.codes.receive(event,s.now()));
+        assertTrue(s.push.codes.receive(packet("instructor_stop_rollcall","").replace("\"rollcall_id\":11","\"rollcall_id\":99"),s.now()));
+        assertTrue(vault.history().toString().contains("0012"));
+        assertNull(s.push.codes.read("70/99",s.now()));
+        assertFalse(vault.received(a,"71","99","0031"));
+        pause(s,false);
+        assertTrue(vault.room(a,"70",Store.obj("lat",24.5,"lon",118.2,"name","测试教室")));
+        assertEquals(1,vault.enrolledRooms().length());vault.syncCourses(a,Collections.emptyList());
+        assertEquals(1,vault.rooms().length());assertEquals(0,vault.enrolledRooms().length());
+    }
+    @Test public void radarFailureReachesHome()throws Exception{
+        WatchService s=start(false);
+        Rules.Item item=new Rules.Item(Store.obj("course_id",70,"rollcall_id",32,"course_title","雷达示例",
+                "status","absent","is_expired",false,"is_radar",true));
+        s.radarWarning(item,"雷达签到未通过，"+Engine.HANDOFF);
+        advance(1100);
+        assertTrue(sees("打开教学平台"));assertTrue(sees("雷达签到未通过，"+Engine.HANDOFF));
+        tap("知道了");assertFalse(sees("打开教学平台"));pause(s,true);
+    }
     @After public void cleanup(){
         if(WatchService.running!=null)WatchService.running.finishWatch("测试结束",false);
         if(active!=null)active.destroy();
         if(app!=null)app.pause().stop().destroy();
         WatchService.resetSession();WatchService.clients=Api::new;
+        Store.instance=null;
     }
 }

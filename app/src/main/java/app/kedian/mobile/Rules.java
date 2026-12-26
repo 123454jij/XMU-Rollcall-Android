@@ -47,7 +47,8 @@ final class Rules {
         return null;
     }
     static final class Item {
-        final String title,course,rid,key;
+        final String title,course,rid,key,verdict;
+        final long time;
         final int kind;
         final boolean expired,signed,pending;
         Item(JSONObject o) {
@@ -55,9 +56,11 @@ final class Rules {
             course=id(o.opt("course_id")); rid=id(o.opt("rollcall_id"));key=course+"/"+rid;
             kind=o.optBoolean("is_radar")?RADAR:o.optBoolean("is_number")?NUMBER:QR;
             expired=o.optBoolean("is_expired",true);
+            time=Attendance.time(o);
             String state=o.optString("status","");
-            signed="on_call_fine".equals(state)||"on_call".equals(state)||"on_call_fine".equals(o.optString("rollcall_status"));
-            pending=!expired && !signed && "absent".equals(state) && !rid.isEmpty();
+            verdict=Attendance.verdict(o);
+            signed=Attendance.PRESENT.equals(verdict)||Attendance.LATE.equals(verdict);
+            pending=!expired&&!signed&&"absent".equals(state)&&Attendance.ABSENT.equals(verdict)&&!rid.isEmpty();
         }
         String type(){return kind==RADAR?"雷达签到":kind==NUMBER?"数字签到":"二维码签到";}
     }
@@ -80,6 +83,8 @@ final class Rules {
             final String value;
             Key(String code,long expiry){value=code;until=expiry;}
         }
+        interface OnCode {void accept(String course,String task,String code);}
+        volatile OnCode onCode;
         private final LinkedHashMap<String,Key> keys=new LinkedHashMap<>();
         private final LinkedHashMap<String,Long> closed=new LinkedHashMap<>();
         synchronized void clear(){keys.clear();closed.clear();}
@@ -110,6 +115,7 @@ final class Rules {
                 Key old=keys.get(key);
                 keys.put(key,new Key(body.getString("number_code"),old==null?now+TTL:old.until));
                 if(keys.size()>10)keys.remove(keys.keySet().iterator().next());
+                if(onCode!=null)onCode.accept(course,rid,body.getString("number_code"));
                 return true;
             }catch(JSONException e){return false;}
         }

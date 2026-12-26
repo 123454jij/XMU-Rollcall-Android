@@ -99,6 +99,7 @@ class Api {
                 }else if("false".equalsIgnoreCase(body))throw new Problem(422,0);
                 return new JSONObject();
             }
+            if(body.startsWith("["))return Store.obj("data",new JSONArray(body));
             return new JSONObject(body);
         }
     }
@@ -130,7 +131,15 @@ class Api {
                 "accuracy",position.optDouble("accuracy",35),"altitude",position.optDouble("altitude",0),
                 "altitudeAccuracy",JSONObject.NULL,"speed",JSONObject.NULL,"heading",JSONObject.NULL);
         }else throw new IllegalArgumentException();
-        exchange(request("/api/rollcall/"+item.rid+"/"+action).put(RequestBody.create(JSON,body.toString())).build(),true);
+        // A service unavailable response with Retry-After: 0 must not replay a position.
+        RequestBody payload=RequestBody.create(JSON,body.toString());
+        RequestBody single=new RequestBody(){
+            @Override public MediaType contentType(){return JSON;}
+            @Override public boolean isOneShot(){return true;}
+            @Override public long contentLength()throws IOException{return payload.contentLength();}
+            @Override public void writeTo(okio.BufferedSink sink)throws IOException{payload.writeTo(sink);}
+        };
+        exchange(request("/api/rollcall/"+item.rid+"/"+action).put(single).build(),true);
     }
 }
 

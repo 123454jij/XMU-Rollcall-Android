@@ -32,7 +32,12 @@ public final class WatchService extends Service implements Engine.Events {
         Paused p=paused;
         return p!=null&&account!=null&&p.id.equals(account.id)?p:null;
     }
-    static void resetSession(){paused=null;lastNote="";revision++;}
+    static final class Reminder {
+        final String uid,key,title,message;
+        Reminder(String id,Rules.Item item,String msg){uid=id;key=item.key;title=item.title;message=msg;}
+    }
+    static volatile Reminder reminder;
+    static void resetSession(){paused=null;lastNote="";reminder=null;revision++;}
     static volatile WatchService running;
     static volatile String lastNote="";
     static volatile long revision;
@@ -77,17 +82,17 @@ public final class WatchService extends Service implements Engine.Events {
         }
         if(worker!=null)return START_NOT_STICKY;
         store=Store.get(this);user=store.current();
-        int radar=store.num("radar",0);
+        int radar=store.radarMode();
         try{
             Notification n=notification("课点签到 · 正在连接","正在核对当前账号",true);
             if(Build.VERSION.SDK_INT>=29){
                 int type=ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC;
-                if(radar==1 && Locator.permission(this))type|=ServiceInfo.FOREGROUND_SERVICE_TYPE_LOCATION;
+                if(radar!=0 && Locator.permission(this))type|=ServiceInfo.FOREGROUND_SERVICE_TYPE_LOCATION;
                 startForeground(24,n,type);
             }else startForeground(24,n);
         }catch(RuntimeException e){finishWatch("无法启动前台服务，请检查系统权限和使用时长",true);return START_NOT_STICKY;}
         if(user==null){finishWatch("请先登录厦大账号",false);return START_NOT_STICKY;}
-        if(radar==1 && !Locator.permission(this)){finishWatch("请允许精确定位，或切换雷达模式",true);return START_NOT_STICKY;}
+        if(radar!=0 && !Locator.permission(this)){finishWatch("请允许精确定位，或切换雷达模式",true);return START_NOT_STICKY;}
         String device=store.str("device","");
         if(device.isEmpty()){device=UUID.randomUUID().toString();store.set("device",device);}
         Paused previous=RESUME.equals(intent.getAction())?pausedFor(user):null;
@@ -96,7 +101,10 @@ public final class WatchService extends Service implements Engine.Events {
         }
         api=clients.create(user.cookies);
         push=new Push(api,this::wake);
-        engine=new Engine(api,push.codes,this,device,user.wait,store.yes("number",true),radar,store.places());
+        push.codes.onCode=(course,task,code)->{
+            if(!closed&&store.received(user,course,task,code))revision++;
+        };
+        engine=new Engine(api,push.codes,this,device,user.wait,store.yes("number",true),radar,store.enrolledRooms());
         long elapsed=previous==null?0:previous.elapsed;
         if(previous!=null){
             polls=previous.polls;
@@ -109,7 +117,7 @@ public final class WatchService extends Service implements Engine.Events {
             if(remain<=0){finishWatch("已按定时设置停止",true);return START_NOT_STICKY;}
             main.postDelayed(()->finishWatch("已按定时设置停止",true),remain);
         }
-        worker=new Thread(()->runLoop(previous!=null),"course-watch");worker.start();
+        worker=new Thread(()->runLoop(),"course-watch");worker.start();
         return START_NOT_STICKY;
     }
     public long now(){return SystemClock.elapsedRealtime();}
@@ -132,8 +140,21 @@ public final class WatchService extends Service implements Engine.Events {
     }
     public void event(String title,String msg,int level){
         if(closed||user==null)return;
-        store.log(user.id,title,msg,level);revision++;
+        revision++;
         update(title,msg,50+((noticeId++)%12));
+    }
+    @Override public void radarWarning(Rules.Item item,String reason){
+        if(closed)return;
+        reminder=new Reminder(user.id,item,reason);
+        event(item.title,reason,3);
+    }
+    @Override public boolean used(String key){return store.radarUsed(user,key);}
+    @Override public boolean reserve(String key){return !closed&&store.claimRadar(user,key);}
+    @Override public void remember(Rules.Item item,String code,String state){
+        if(closed)return;
+        Reminder last=reminder;
+        if(last!=null&&user.id.equals(last.uid)&&last.key.equals(item.key)&&(item.signed||item.expired))reminder=null;
+        if(store.note(user,item,code,state))revision++;
     }
     private void message(String msg){
         status=msg;revision++;
@@ -141,7 +162,7 @@ public final class WatchService extends Service implements Engine.Events {
     }
     public void rowsChanged(){if(!closed)revision++;}
     List<Engine.Row> rows(){return engine==null?Collections.emptyList():engine.rows;}
-    private void runLoop(boolean resumed){
+    private void runLoop(){
         int failures=0;
         boolean connected=false;
         String saved=user.cookies;
@@ -155,7 +176,6 @@ public final class WatchService extends Service implements Engine.Events {
                     if(closed)return;
                     connected=true;push.open();
                     if(closed)return;
-                    store.log(user.id,resumed?"继续监控":"开始监控","每 "+store.num("interval",60)+" 秒检查一次",0);
                 }
                 engine.tick();
                 if(closed)return;
@@ -226,7 +246,6 @@ public final class WatchService extends Service implements Engine.Events {
             lastNote=pause?"":reason;
             if(running==this)running=null;
             revision++;main.removeCallbacksAndMessages(null);
-            if(user!=null)store.log(user.id,pause?"暂停监控":"监控结束",pause?"可在首页继续":reason,alert?3:0);
             if(alert)update("课点签到 · 监控结束",reason,25);
             stopForeground(STOP_FOREGROUND_REMOVE);
         }

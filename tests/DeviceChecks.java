@@ -49,13 +49,16 @@ public class DeviceChecks extends Instrumentation {
         try{
             Context c=getTargetContext();
             Store s=Store.get(c);
-            if(!s.users().isEmpty()||s.places().length()!=0||WatchService.running!=null)
+            if(!s.users().isEmpty()||s.rooms().length()!=0||WatchService.running!=null)
                 throw new IllegalStateException("Requires an empty emulator app profile");
             Check.main(new String[0]);
             socketEvents();
             Check.verify(!s.readError,"keystore init");
             s.storeUser("901","local-user","sid=local-only","12%");
-            s.log("901","sample-course","test-event",1);
+            s.note(s.current(),new Rules.Item(Check.row(11,1).put("course_title","sample-course")),"0123",Attendance.PRESENT);
+            s.syncCourses(s.current(),Collections.singletonList(Store.obj("cid","70","title","sample-course")));
+            Check.verify(s.room(s.current(),"70",Store.obj("name","test-room","lat",24.501,"lon",118.101)),"save room");
+            Check.verify(s.claimRadar(s.current(),"70/12"),"reserve one attempt");
             s.storeUser("902","second-test","sid=fixture","2");
             Check.verify(!s.writeError,"encrypt");
             Map<String,?> values=c.getSharedPreferences("vault",Context.MODE_PRIVATE).getAll();
@@ -65,6 +68,8 @@ public class DeviceChecks extends Instrumentation {
             Check.verify(!s.readError&&s.current()!=null&&"902".equals(s.current().id)&&s.history().isEmpty(),"restore separate account");
             s.set("now","901");
             Check.verify(s.current().cookies.equals("sid=local-only")&&s.current().wait.equals("12%")&&s.history().size()==1,"restore profile and records");
+            Check.verify("0123".equals(s.history().get(0).optString("code"))&&s.enrolledRooms().length()==1,"restore code and room");
+            Check.verify(!s.claimRadar(s.current(),"70/12"),"no process restart replay");
             s.remove("901");s.remove("902");
             Check.verify(!s.writeError,"durable removal");
             Store.instance=null;

@@ -155,7 +155,7 @@ final class MonitorChecks {
             await("code rendered on accepted card",()->submissions.get()==1&&shows("签到码")&&shows("0058"));
             first.confirmed=true;WatchService s=WatchService.running;s.wake();
             await("code retained on confirmed card",()->shows("已签到")&&shows("0058"));
-            Check.verify(!store.history().toString().contains("0058"),"digits not persisted");
+            Check.verify(store.history().toString().contains("0058"),"code kept in attendance");
             for(StatusBarNotification n:screen.getSystemService(NotificationManager.class).getActiveNotifications()){
                 Bundle extras=n.getNotification().extras;
                 Check.verify(!String.valueOf(extras.getCharSequence(Notification.EXTRA_TEXT)).contains("0058"),"digits not in notification");
@@ -193,7 +193,7 @@ final class MonitorChecks {
             tap("暂停监控");checkPaused(third,"0049");
             tap("结束监控");
             await("end without leaving app",()->shows("开始监控")&&WatchService.pausedFor(store.current())==null);
-            Check.verify(submissions.get()==1&&!store.history().toString().contains("0049"),"reminder isolation");
+            Check.verify(submissions.get()==1&&store.history().toString().contains("0049"),"reminder isolation");
         }finally{
             ui(()->{
                 WatchService running=WatchService.running;

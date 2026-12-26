@@ -14,6 +14,10 @@ final class Engine {
         JSONObject locate() throws InterruptedException;
         boolean stopped();
         default void rowsChanged(){}
+        default void remember(Rules.Item item,String number,String state){}
+        default void radarWarning(Rules.Item item,String reason){event(item.title,reason,3);}
+        default boolean used(String key){return false;}
+        default boolean reserve(String key){return true;}
     }
     static final class Row {
         final Rules.Item item;final String status;
@@ -32,7 +36,6 @@ final class Engine {
     private static class Track {
         boolean seen,attempted,accepted,verified,skip,blocked;
         long since;
-        int position;
         String result="";
     }
     private final Map<String,Track> tracks=new LinkedHashMap<>();
@@ -45,12 +48,13 @@ final class Engine {
     private final Api api;
     private final int radar;
     private final boolean number;
-    private final JSONArray places;
+    private final JSONObject rooms;
+    static final String HANDOFF="请到教学平台手动签到";
     volatile List<Row> rows=Collections.emptyList();
     boolean quick;
-    Engine(Api api,Rules.CodeCache cache,Events events,String device,String wait,boolean number,int radar,JSONArray places){
+    Engine(Api api,Rules.CodeCache cache,Events events,String device,String wait,boolean number,int radar,JSONObject rooms){
         this.api=api;this.events=events;this.codes=cache;this.device=device;this.wait=wait;
-        this.number=number;this.radar=radar;this.places=places;
+        this.number=number;this.radar=radar;this.rooms=rooms;
     }
     boolean request(Action a){return pending.putIfAbsent(a.key,a)==null;}
     String displayCode(Rules.Item item){
@@ -96,6 +100,9 @@ final class Engine {
                 }
                 tracks.put(it.key,t);
             }
+            String state=it.pending?Attendance.OPEN:it.verdict;
+            if(it.expired&&Attendance.ABSENT.equals(state)&&it.time==0)state=Attendance.UNKNOWN;
+            events.remember(it,displayCode(it),state);
             Row row=check(it,t,action);
             if(row!=null)shown.add(row);
         }
@@ -105,18 +112,43 @@ final class Engine {
     }
     private Row locked(Rules.Item it,String what){return new Row(it,what,false,false);}
     private Row manual(Rules.Item it,String what){return new Row(it,what,it.kind!=Rules.QR,false);}
+    private Row handoff(Rules.Item it,Track track,String reason){
+        track.attempted=true;track.accepted=false;
+        track.result=reason+"，"+HANDOFF;
+        if(attempted.add(it.key))events.reserve(it.key);
+        events.remember(it,null,"请核对");
+        events.radarWarning(it,track.result);
+        return locked(it,track.result);
+    }
+    /** Only bind the saved classroom to a fresh fix consistent with that room. */
+    static boolean nearby(JSONObject room,JSONObject phone){
+        if(phone==null||room==null)return false;
+        double a=room.optDouble("lat"),b=room.optDouble("lon"),x=phone.optDouble("lat"),y=phone.optDouble("lon");
+        if(!Rules.point(a,b)||!Rules.point(x,y))return false;
+        double lat=Math.toRadians(x-a),lon=Math.toRadians(y-b);
+        double h=Math.pow(Math.sin(lat/2),2)+Math.cos(Math.toRadians(a))*Math.cos(Math.toRadians(x))*Math.pow(Math.sin(lon/2),2);
+        double meters=12742000d*Math.asin(Math.min(1d,Math.sqrt(h)));
+        double radius=Math.max(20,Math.min(120,phone.optDouble("accuracy",20)));
+        return meters<=radius;
+    }
     private Row check(Rules.Item it,Track t,Action action)throws Exception {
         if(it.signed){
-            if(t.seen&&!t.verified)events.event(it.title,"平台已确认签到",1);
+            if(t.seen&&!t.verified)events.event(it.title,Attendance.LATE.equals(it.verdict)?"平台记录为迟到":"平台已确认签到",1);
             // A student's confirmation does not end the class rollcall. The code
             // stays visible while it is active, but t.verified still blocks a retry.
             t.verified=true;
             if(it.expired)codes.close(it.key,events.now());
-            return it.expired?null:locked(it,"已签到");
+            return it.expired?null:locked(it,Attendance.LATE.equals(it.verdict)?"迟到":"已签到");
         }
         if(!it.pending||t.verified||codes.stopped(it.key,events.now())){
             if(it.expired || !it.pending)codes.close(it.key,events.now());
             return it.expired?null:locked(it,"当前无需提交");
+        }
+        if(it.kind==Rules.RADAR){
+            if(t.accepted)return handoff(it,t,"平台尚未确认");
+            if(t.attempted||events.used(it.key)){
+                return locked(it,t.result.contains(HANDOFF)?t.result:"本次已停止自动提交，"+HANDOFF);
+            }
         }
         if(!t.seen){
             t.seen=true;
@@ -138,8 +170,8 @@ final class Engine {
                 if(!number)return manual(it,"等你输入课堂数字码");
                 if(codes.read(it.key,events.now())==null)return manual(it,"等待推送，也可手动输入");
             }else {
-                if(radar==0)return manual(it,"等你选择签到位置");
-                if(radar==2 && places.length()==0)return manual(it,"请手动选择位置");
+                if(radar==0)return manual(it,"仅提醒 · 可使用手机定位签到");
+                if(radar==2&&rooms.optJSONObject(it.course)==null)return handoff(it,t,"本课未保存位置");
             }
             if(!t.skip&&!wait.equals("0")){
                 if(t.since==0)t.since=events.now();
@@ -164,13 +196,17 @@ final class Engine {
             if(it.kind==Rules.NUMBER){
                 code=codes.read(it.key,events.now());
                 if(code==null)return manual(it,"数字码已失效，请手动输入");
-            }else if(radar==1){
-                place=events.locate();
-                if(place==null){
-                    t.attempted=true;t.result="未获取到定位，请手动签到";
-                    events.event(it.title,t.result,3);return manual(it,t.result);
-                }
-            }else place=places.optJSONObject(t.position);
+            }else{
+                JSONObject phone=events.locate();
+                if(events.stopped())return locked(it,"已停止");
+                if(phone==null)return handoff(it,t,"未获取到手机定位");
+                if(radar==2){
+                    JSONObject room=rooms.optJSONObject(it.course);
+                    if(!nearby(room,phone))return handoff(it,t,"手机定位与课程位置不符");
+                    place=Store.obj("lat",room.getDouble("lat"),"lon",room.getDouble("lon"),
+                            "accuracy",phone.optDouble("accuracy",35),"altitude",phone.optDouble("altitude",0));
+                }else place=phone;
+            }
         }
         // Recheck the authoritative list after a potentially slow wait or GPS fix.
         if(!direct && ((!t.skip && !wait.equals("0")) || it.kind==Rules.RADAR)){
@@ -183,23 +219,31 @@ final class Engine {
             code=codes.read(it.key,events.now());
             if(code==null)return manual(it,"推送已失效，请手动输入");
         }
+        if(it.kind==Rules.RADAR&&!events.reserve(it.key)){
+            attempted.add(it.key);
+            return handoff(it,t,"未能确认本次提交状态");
+        }
         attempted.add(it.key);
         if(events.stopped())return locked(it,"已停止");
         t.attempted=true;t.result="结果未知，请核对后再操作";
         try{
             api.answer(it,code,place,device);
             t.accepted=true;quick=true;
+            events.remember(it,it.kind==Rules.NUMBER?code:null,"待确认");
             events.event(it.title,it.type()+"已提交，待平台确认",0);
             return locked(it,"已提交，等待确认");
         }catch(Api.Problem e){
-            if(e.auth||e.retry){events.event(it.title,t.result,3);throw e;}
-            if(!direct && it.kind==Rules.RADAR && radar==2 && (e.status==400 || e.status==422) && t.position+1<places.length()){
-                attempted.remove(it.key);
-                t.position++;t.attempted=false;quick=true;return manual(it,"该位置未通过，将检查下一处");
+            if(it.kind==Rules.RADAR){
+                Row warning=handoff(it,t,e.status==422||e.status==400?"雷达签到未通过":"提交结果未确认");
+                if(e.auth||e.retry)throw e;
+                return warning;
             }
+            if(e.auth||e.retry){events.event(it.title,t.result,3);throw e;}
             t.result="提交未通过（"+e.status+"），请手动核对";
-        }catch(IOException e){
-            events.event(it.title,t.result,3);throw e;
+        }catch(IOException|JSONException e){
+            if(it.kind==Rules.RADAR)handoff(it,t,"雷达签到结果未知");
+            else events.event(it.title,t.result,3);
+            throw e;
         }
         events.event(it.title,t.result,3);return manual(it,t.result);
     }

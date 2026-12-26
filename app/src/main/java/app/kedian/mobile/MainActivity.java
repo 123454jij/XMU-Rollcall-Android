@@ -22,7 +22,9 @@ public final class MainActivity extends Ui {
     private LinearLayout body,nav;
     private ScrollView scroll;
     private Store store;
-    private int tab;
+    private int tab,backTab,filter,limit=Attendance.RECENT;
+    private boolean allTerms;
+    private long syncVersion;
     private TextView timer,pushLine;
     private final List<CodeLine> numbers=new ArrayList<>();
     private boolean launching;
@@ -34,7 +36,7 @@ public final class MainActivity extends Ui {
     private final Runnable update=new Runnable(){
         public void run(){
             if(!visible)return;
-            if(last!=WatchService.revision)render(false);
+            if(last!=WatchService.revision||syncVersion!=SchoolSync.version)render(false);
             clock();
             h.postDelayed(this,900);
         }
@@ -42,7 +44,11 @@ public final class MainActivity extends Ui {
     @Override public void onCreate(Bundle state){
         super.onCreate(state);
         store=Store.get(this);
-        if(state!=null)tab=state.getInt("tab",0);
+        if(state!=null){
+            tab=state.getInt("tab",0);backTab=state.getInt("backTab",0);
+            filter=state.getInt("filter",0);allTerms=state.getBoolean("allTerms");
+            limit=state.getInt("limit",Attendance.RECENT);
+        }
         LinearLayout root=col();scroll=put(root,new ScrollView(this),M,0,1);
         scroll.setVerticalScrollBarEnabled(false);scroll.setFillViewport(true);scroll.setOverScrollMode(View.OVER_SCROLL_IF_CONTENT_SCROLLS);
         body=col();scroll.addView(body,new ScrollView.LayoutParams(M,W));
@@ -51,7 +57,7 @@ public final class MainActivity extends Ui {
         frame(root);
         if(store.readError)toast("原有会话无法读取，请重新登录");
     }
-    @Override protected void onSaveInstanceState(Bundle b){super.onSaveInstanceState(b);b.putInt("tab",tab);}
+    @Override protected void onSaveInstanceState(Bundle b){super.onSaveInstanceState(b);b.putInt("tab",tab);b.putInt("backTab",backTab);b.putInt("filter",filter);b.putBoolean("allTerms",allTerms);b.putInt("limit",limit);}
     @Override protected void onResume(){
         super.onResume();visible=true;render(false);h.removeCallbacks(update);h.post(update);
     }
@@ -62,8 +68,18 @@ public final class MainActivity extends Ui {
     }
     @Override protected void onDestroy(){io.shutdownNow();super.onDestroy();}
     @Override protected void onNewIntent(Intent intent){super.onNewIntent(intent);tab=0;render(true);}
-    @Override public void onBackPressed(){if(tab!=0){tab=0;render(true);}else super.onBackPressed();}
-    String format(long time,String pattern){return new SimpleDateFormat(pattern,Locale.CHINA).format(new Date(time));}
+    @Override public void onBackPressed(){if(tab!=0)go(tab==3?backTab:0);else super.onBackPressed();}
+    void go(int next){
+        if(next==3&&tab!=3)backTab=tab;
+        if(next!=tab){filter=0;limit=Attendance.RECENT;allTerms=false;}
+        tab=next;
+        if((tab==1||tab==3)&&store.current()!=null)SchoolSync.start(store,tab==1,false);
+        render(true);
+    }
+    String format(long time,String pattern){
+        SimpleDateFormat fmt=new SimpleDateFormat(pattern,Locale.CHINA);fmt.setTimeZone(TimeZone.getTimeZone("Asia/Shanghai"));
+        return fmt.format(new Date(time));
+    }
     String durationText(long elapsed){
         long seconds=elapsed/1000;
         return String.format(Locale.CHINA,"%02d:%02d:%02d",seconds/3600,seconds/60%60,seconds%60);
@@ -79,18 +95,18 @@ public final class MainActivity extends Ui {
     void render(boolean reset){
         if(isFinishing()||isDestroyed())return;
         int offset=reset?0:scroll.getScrollY();
-        last=WatchService.revision;body.removeAllViews();nav.removeAllViews();timer=null;pushLine=null;numbers.clear();
+        syncVersion=SchoolSync.version;last=WatchService.revision;body.removeAllViews();nav.removeAllViews();timer=null;pushLine=null;numbers.clear();
         int width=getResources().getConfiguration().screenWidthDp;
         int inset=Math.max(width<360?15:20,(width-565)/2);
         body.setPadding(dp(inset),dp(16),dp(inset),dp(26));
-        if(tab==0)home();else if(tab==1)history();else prefs();
+        if(tab==0)home();else if(tab==1)history();else if(tab==3)coursePage();else prefs();
         String[] names={"首页","记录","设置"},icons={"home","log","settings"};
         for(int i=0;i<3;i++){
             final int k=i;int color=tab==i?TEAL:SUB;
             LinearLayout t=put(nav,col(),0,W,1);t.setGravity(Gravity.CENTER);pad(t,4,8);
             View v=put(t,icon(icons[i],color),24,24);space(t,3);
             put(t,label(names[i],12,color,tab==i),W,W);
-            click(t,WHITE,10,()->{tab=k;render(true);});
+            click(t,WHITE,10,()->go(k));
             t.setSelected(i==tab);t.setContentDescription(names[i]);
         }
         clock();scroll.post(()->scroll.scrollTo(0,offset));
@@ -134,12 +150,20 @@ public final class MainActivity extends Ui {
         acct.setMaxWidth(dp(82));click(user,WHITE,22,this::accounts);
         space(body,18);
     }
-    String radarName(){int m=store.num("radar",0);return m==0?"仅提醒":m==1?"手机定位":"已存位置";}
+    String radarName(){int m=store.radarMode();return m==0?"仅提醒":m==1?"手机定位":"课程位置";}
     String waitValue(){Store.Account a=store.current();return a==null?store.str("defaultWait","10%"):a.wait;}
     void home(){
         top("课点签到");
         Store.Account a=store.current();WatchService s=WatchService.running;
         WatchService.Paused paused=WatchService.pausedFor(a);
+        LinearLayout notice=put(body,line());pad(notice,13,12);notice.setBackground(shape(0xfffff0d4,16));
+        put(notice,icon("bell",0xff965000),22,22);space(notice,10);
+        LinearLayout warning=put(notice,col(),0,W,1);
+        put(warning,label("数字签到必须在老师发起前开启监控",15,0xff794100,true));
+        space(warning,4);
+        put(warning,txt(s!=null?"请保持监控并确认数字推送已连接。错过推送需手动输入签到码。":
+                "请提前点「"+(paused!=null?"继续监控":"开始监控")+"」，确认数字推送已连接。错过推送需手动输入签到码。",12,0xff87521e));
+        space(body,14);
         FrameLayout hero=put(body,new FrameLayout(this));
         GradientDrawable gradient=new GradientDrawable(GradientDrawable.Orientation.TL_BR,new int[]{0xff102f37,0xff075151,0xff087865});
         gradient.setCornerRadius(dp(24));hero.setBackground(gradient);hero.setClipToOutline(true);
@@ -180,7 +204,6 @@ public final class MainActivity extends Ui {
             put(buttons,btn("结束监控",WHITE,0x28ffffff,()->{
                 if(WatchService.pausedFor(store.current())!=paused||launching)return;
                 WatchService.resetSession();
-                store.log(a.id,"监控结束","本次共检查 "+paused.polls+" 次",0);
                 render(true);
             }),W,W).setMinHeight(dp(48));
         }
@@ -188,16 +211,30 @@ public final class MainActivity extends Ui {
             space(body,10);
             TextView note=put(body,txt(WatchService.lastNote+" · 查看账号",13,WARM));pad(note,13,12);click(note,0xfffcf0dc,14,this::accounts);
         }
-        if(s!=null)for(Engine.Row row:s.rows())task(s,row);
+        WatchService.Reminder alert=WatchService.reminder;
+        boolean shown=false;
+        if(s!=null)for(Engine.Row row:s.rows()){
+            task(s,row);
+            if(alert!=null&&alert.key.equals(row.item.key)&&row.status.contains(Engine.HANDOFF))shown=true;
+        }
+        if(!shown&&alert!=null&&a!=null&&alert.uid.equals(a.id)){
+            space(body,12);LinearLayout note=card();pad(note,15,14);
+            put(note,label(alert.title,16,INK,true));space(note,6);
+            put(note,label(alert.message,14,RED,true));space(note,10);
+            LinearLayout buttons2=put(note,line());
+            put(buttons2,btn("打开教学平台",WHITE,TEAL,this::platform),0,W,1);space(buttons2,8);
+            put(buttons2,btn("知道了",TEAL,TINT,()->{if(WatchService.reminder==alert)WatchService.reminder=null;render(false);}),W,W);
+        }
         heading("签到方式",s==null?"监控设置":"查看设置",()->{tab=2;render(true);});
         LinearLayout modes=card();
         entry(modes,"number","数字签到","接收课堂数字码",store.yes("number",true)?"自动提交":"仅提醒",this::numberMode);
-        entry(modes,"pin","雷达签到","使用你选择的位置",radarName(),this::radarMode);
+        entry(modes,"pin","雷达签到","每次最多提交一次",radarName(),this::radarMode);
         entry(modes,"qr","二维码签到","请在校方应用中扫码","仅提醒",()->info("二维码签到","检测到二维码签到时，课点会提醒你。在校方应用中扫描老师展示的二维码即可。"));
-        if(a!=null&&!store.history().isEmpty()){
-            heading("最近记录","全部记录",()->{tab=1;render(true);});
+        List<JSONObject> latest=store.history();
+        if(a!=null&&!latest.isEmpty()){
+            heading("最近签到","全部记录",()->go(1));
             LinearLayout recent=card();int count=0;
-            for(JSONObject log:store.history()){logRow(recent,log);if(++count==2)break;}
+            for(JSONObject log:latest){attendanceRow(recent,log,false);if(++count==2)break;}
         }else{
             space(body,14);LinearLayout note=put(body,line());pad(note,4,0);
             put(note,icon("lock",SUB),15,15);space(note,6);
@@ -232,37 +269,120 @@ public final class MainActivity extends Ui {
         space(body,13);LinearLayout box=card();pad(box,16,16);
         put(box,label(it.type(),12,TEAL,true));space(box,6);put(box,label(it.title,18,INK,true));
         if(it.kind==Rules.NUMBER)numbers.add(new CodeLine(box,s,it));
-        space(box,7);put(box,txt(row.status,14,SUB));
+        space(box,7);
+        boolean manualRadar=it.kind==Rules.RADAR&&row.status.contains(Engine.HANDOFF);
+        put(box,label(row.status,14,manualRadar?RED:SUB,manualRadar));
+        if(manualRadar){space(box,10);put(box,btn("打开教学平台",WHITE,TEAL,this::platform));}
         if(!row.canSend)return;
         space(box,13);LinearLayout buttons=put(box,line());
         if(row.waiting){
             put(buttons,btn("跳过等待",WHITE,TEAL,()->send(s,new Engine.Action(it,true,null,null))),0,W,1);space(buttons,9);
         }
-        put(buttons,btn(it.kind==Rules.NUMBER?"输入数字码":"选择位置",TEAL,TINT,()->manual(s,it)),0,W,1);
+        put(buttons,btn(it.kind==Rules.NUMBER?"输入数字码":"用手机定位签到",TEAL,TINT,()->manual(s,it)),0,W,1);
     }
-    void logRow(LinearLayout root,JSONObject row){
-        int level=row.optInt("level");String glyph=level==1?"done":level==2?"bell":level==3?"info":"clock";
-        entry(root,glyph,row.optString("title"),row.optString("detail"),format(row.optLong("time"),"HH:mm:ss"),null);
+    void platform(){
+        try{startActivity(new Intent(Intent.ACTION_VIEW,Uri.parse(Api.BASE+"/")));}
+        catch(ActivityNotFoundException e){info("请手动签到","请打开厦大教学平台，核对本次签到情况并完成签到。");}
+    }
+    void attendanceRow(LinearLayout box,JSONObject item,boolean showCode){
+        if(box.getChildCount()>0)divider(box);
+        String state=item.optString("status",Attendance.UNKNOWN);
+        long when=item.optLong("time");
+        int kind=item.optInt("kind");
+        boolean signed=Attendance.PRESENT.equals(state),absent=Attendance.ABSENT.equals(state);
+        int ink=absent?RED:signed?TEAL:WARM;
+        int tint=absent?0xffffece8:signed?TINT:0xfffff2db;
+        LinearLayout row=put(box,line());pad(row,11,13);
+        put(row,tile(signed?"done":absent?"info":"clock",tint,ink),39,39);space(row,11);
+        LinearLayout description=put(row,col(),0,W,1);
+        put(description,label(item.optString("title","课堂签到"),16,INK,true));
+        space(description,5);
+        String stamp=when<=0?"时间未知":format(when,format(when,"yyyy").equals(format(System.currentTimeMillis(),"yyyy"))?"MM-dd HH:mm":"yy-MM-dd HH:mm");
+        put(description,txt(stamp+" · "+Attendance.title(kind),12,SUB));
+        if(showCode&&kind==Rules.NUMBER){
+            space(description,5);
+            String code=item.optString("code","");
+            if(Rules.code(code)){
+                TextView digits=put(description,label("签到码  "+code,14,TEAL,true));
+                digits.setSaveEnabled(false);
+            }else put(description,txt("未获取到签到码",12,SUB));
+        }
+        space(row,6);
+        LinearLayout right=put(row,col(),W,W);right.setGravity(Gravity.END);
+        TextView badge=put(right,label(state,13,ink,true),W,W);pad(badge,9,5);badge.setBackground(shape(tint,10));
+        if(item.optInt("total")>0){
+            space(right,7);
+            put(right,txt(item.optInt("signed")+" / "+item.optInt("total")+" 人",12,SUB),W,W);
+        }
+    }
+    void noLogin(){
+        LinearLayout box=card();pad(box,18,22);
+        put(box,label("请先登录教学平台",17,INK,true));space(box,8);
+        put(box,txt("登录后同步本人课程和最近签到记录。",14,SUB));space(box,18);
+        put(box,btn("登录厦大账号",WHITE,TEAL,this::login));
+    }
+    void refresh(boolean history){
+        if(!SchoolSync.start(store,history,true))toast(SchoolSync.running()?"正在同步，请稍候":"请稍候再刷新");
+        render(false);
+    }
+    void summary(Store.Account a,List<JSONObject> rows){
+        boolean records=rows!=null;
+        LinearLayout panel=card();pad(panel,15,14);
+        LinearLayout line=put(panel,line());
+        long time=store.numLong((records?"historyAt":"coursesAt")+a.id);
+        LinearLayout copy=put(line,col(),0,W,1);
+        String stamp=time==0?"尚未同步":format(time,"MM-dd").equals(format(System.currentTimeMillis(),"MM-dd"))?
+                "上次同步 "+format(time,"HH:mm:ss"):"上次同步 "+format(time,"MM-dd HH:mm");
+        put(copy,label(stamp,15,INK,true));space(copy,4);
+        String note=SchoolSync.note(a);
+        if(note.isEmpty())note=records?"按签到时间排列":"已同步 "+store.courses().size()+" 门课程";
+        put(copy,txt(note,12,note.contains("未")||note.contains("失效")?WARM:SUB));
+        space(line,6);
+        put(line,btn(SchoolSync.running()?"同步中":"刷新",TEAL,TINT,()->refresh(records)),W,W);
+        if(records){
+            space(panel,12);
+            LinearLayout bottom=put(panel,line());
+            int absent=0;
+            for(JSONObject item:rows)if(Attendance.ABSENT.equals(item.optString("status")))absent++;
+            put(bottom,label("共 "+rows.size()+" 次  ·  缺勤 "+absent+" 次",13,absent==0?SUB:RED,true),0,W,1);
+            TextView manage=put(bottom,label("雷达坐标  ›",14,TEAL,true),W,W);pad(manage,7,7);
+            click(manage,WHITE,10,this::places);
+        }
     }
     void history(){
-        top("监控记录");
-        ArrayList<JSONObject> items=store.history();
-        if(items.isEmpty()){
-            LinearLayout c=card();c.setGravity(Gravity.CENTER);pad(c,18,33);put(c,tile("log",TINT,TEAL),49,49);space(c,15);
-            put(c,label("暂无记录",17,INK,true),W,W);space(c,8);
-            put(c,txt("开始监控后，这里会显示签到结果",13,SUB),W,W);space(c,21);
-            put(c,btn("返回首页",TEAL,TINT,()->{tab=0;render(true);}),W,W);return;
+        top("签到记录");
+        Store.Account a=store.current();if(a==null){noLogin();return;}
+        List<JSONObject> items=store.history();
+        summary(a,items);
+        space(body,15);
+        LinearLayout choices=put(body,line());
+        String[] names={"全部","缺勤","数字码"};
+        for(int i=0;i<names.length;i++){
+            int k=i;
+            if(i>0)space(choices,7);
+            TextView b=put(choices,btn(names[i],k==filter?WHITE:SUB,k==filter?TEAL:WHITE,()->{
+                filter=k;limit=Attendance.RECENT;render(true);
+            }),0,W,1);
+            b.setSelected(k==filter);
         }
-        LinearLayout cap=put(body,line());put(cap,txt("最多保留本账号最近 120 条记录",12,SUB),0,W,1);
-        put(cap,btn("清空",RED,WHITE,()->{
-            Store.Account a=store.current();
-            ask("清空本机记录？","只会清除当前账号的本机记录。","清空",()->{store.set("events"+a.id,new JSONArray());render(true);});
-        }),W,W);
-        String date="";LinearLayout box=null;
-        for(JSONObject log:items){
-            String stamp=format(log.optLong("time"),"yyyy 年 M 月 d 日");
-            if(!date.equals(stamp)){heading(stamp,null,null);date=stamp;box=card();}
-            logRow(box,log);
+        items.removeIf(o->filter==1&&!Attendance.ABSENT.equals(o.optString("status"))||filter==2&&o.optInt("kind")!=Rules.NUMBER);
+        heading(filter==1?"缺勤记录":filter==2?"数字签到":"最近签到记录",items.isEmpty()?null:"清空本机记录",()->{
+            if(SchoolSync.running()){toast("请在同步完成后清空");return;}
+            ask("清空本机签到记录？","清除这个账号的全部签到记录和签到码，保留课程位置。教学平台的记录不受影响。","清空",()->{
+                store.clearHistory(a);render(true);
+            });
+        });
+        if(items.isEmpty()){
+            LinearLayout box=card();box.setGravity(Gravity.CENTER);pad(box,20,32);
+            put(box,tile("log",TINT,TEAL),46,46);space(box,14);
+            put(box,label(filter==1?"暂无缺勤记录":filter==2?"暂无数字签到":SchoolSync.running()?"正在读取记录":"暂无签到记录",16,INK,true),W,W);
+            space(box,6);put(box,txt("仅显示本人签到结果，最终以教学平台为准。",12,SUB),W,W);
+        }else{
+            for(int i=0;i<Math.min(limit,items.size());i++){
+                attendanceRow(card(),items.get(i),true);space(body,10);
+            }
+            if(items.size()>limit)put(body,btn("再看 "+Math.min(10,items.size()-limit)+" 条",TEAL,WHITE,()->{limit+=10;render(false);}));
+            space(body,6);put(body,txt("刷新会核对最近 10 次签到。本机最多保留 120 条，未确认结果请到教学平台核对。",12,SUB));
         }
     }
     void prefs(){
@@ -276,11 +396,11 @@ public final class MainActivity extends Ui {
         heading("签到",null,null);LinearLayout modes=card();
         entry(modes,"number","数字签到",null,store.yes("number",true)?"自动提交":"仅提醒",this::numberMode);
         entry(modes,"pin","雷达签到",null,radarName(),this::radarMode);
-        entry(modes,"list","已存位置",null,store.places().length()+" 处",this::places);
+        entry(modes,"list","课程位置","按课程管理雷达坐标",store.rooms().length()+" 门已设",this::places);
         entry(modes,"clock","自动提交前",null,Rules.waitLabel(waitValue()),this::waitPref);
         heading("关于",null,null);LinearLayout about=card();
         entry(about,"lock","隐私与使用说明",null,null,this::privacy);
-        entry(about,"info","开源许可",null,"1.1.0",this::licenses);
+        entry(about,"info","开源许可",null,"1.2.0",this::licenses);
     }
 
     boolean idle(){
@@ -295,7 +415,7 @@ public final class MainActivity extends Ui {
         super.onActivityResult(code,result,data);
         if(code==202 && result==RESULT_OK){
             WatchService.resetSession();
-            tab=0;render(true);
+            SchoolSync.start(store,true,true);go(0);
         }
     }
     void accounts(){
@@ -312,11 +432,11 @@ public final class MainActivity extends Ui {
             if(index==users.size()){login();return;}
             Store.Account a=users.get(index);
             choose(a.name,new String[]{"切换到此账号","重新登录","从本机移除"},i->{
-                if(i==0){if(!a.id.equals(store.str("now","")))WatchService.resetSession();store.set("now",a.id);tab=0;render(true);}
+                if(i==0){if(!a.id.equals(store.str("now","")))WatchService.resetSession();store.set("now",a.id);SchoolSync.start(store,true,false);go(0);}
                 else if(i==1)login();
-                else ask("移除 "+a.name+"？","本机保存的登录会话和该账号的监控记录会一并删除。","移除",()->{
+                else ask("移除 "+a.name+"？","该账号的会话、签到记录、签到码和课程位置会一并删除。","移除",()->{
                     if(WatchService.pausedFor(a)!=null)WatchService.resetSession();
-                    store.remove(a.id);WatchService.lastNote="";getSystemService(NotificationManager.class).cancelAll();render(true);
+                    store.remove(a.id);WatchService.reminder=null;WatchService.lastNote="";getSystemService(NotificationManager.class).cancelAll();render(true);
                 });
             });
         });
@@ -330,16 +450,24 @@ public final class MainActivity extends Ui {
         if(idle())choose("数字签到",new String[]{"收到本课堂推送后自动提交","仅提醒，手动输入数字码"},i->save("number",i==0));
     }
     void radarMode(){
-        if(!idle())return;
-        choose("雷达签到",new String[]{"仅提醒，签到时选择位置","自动使用手机当前位置","按顺序使用已存位置","管理已存位置"},i->{
-            if(i==0)save("radar",0);
-            if(i==1)ask("启用当前位置签到？","监控期间，检测到雷达签到并满足等待条件后，应用会获取近期的精确位置并提交给教学平台。","允许定位",()->needLocation(()->save("radar",1)));
-            if(i==2){
-                if(store.places().length()==0){toast("请先添加位置，再选择此模式");places();}
-                else ask("使用已存位置？","仅在检测到雷达签到时按列表顺序提交。请核对位置与实际教室一致。","启用",()->save("radar",2));
-            }
-            if(i==3)places();
+        Store.Account a=store.current();
+        if(a==null){login();return;}
+        choose("雷达签到",new String[]{"仅提醒，手动获取手机定位","自动使用手机当前位置","自动使用本课位置","管理课程位置"},i->{
+            if(i==3){places();return;}
+            changeRadar(a,i);
         });
+    }
+    void changeRadar(Store.Account a,int mode){
+        if(!idle())return;
+        String key="radarMode"+a.id;
+        if(mode==0){save(key,0);return;}
+        if(mode==2&&store.enrolledRooms().length()==0){
+            toast("请先给课程设置位置");if(tab!=3)places();return;
+        }
+        ask(mode==2?"使用课程位置？":"启用手机定位？",mode==2?
+            "只匹配本门课的坐标，同时核对手机当前位置。缺少坐标、位置不符或提交失败时，请改用教学平台。每次签到只提交一次。":
+            "检测到雷达签到时，使用手机精确定位提交一次。若未通过，请在教学平台签到。",
+            "启用",()->needLocation(()->save(key,mode)));
     }
     void interval(){
         if(!idle())return;
@@ -378,47 +506,98 @@ public final class MainActivity extends Ui {
         });
     }
     String coords(JSONObject p){return String.format(Locale.US,"%.6f, %.6f",p.optDouble("lat"),p.optDouble("lon"));}
-    void places(){
-        if(!idle())return;
-        JSONArray list=store.places();
-        String[] options=new String[list.length()+2];
-        for(int i=0;i<list.length();i++){
-            JSONObject p=list.optJSONObject(i);options[i]=(i+1)+". "+p.optString("name")+"\n"+coords(p);
+    void places(){if(store.current()==null){login();return;}go(3);}
+    void coursePage(){
+        LinearLayout header=put(body,line());
+        put(header,btn("‹  返回",TEAL,WHITE,()->go(backTab)),W,W);space(header,13);
+        put(header,label("课程位置",22,INK,true),0,W,1);space(body,15);
+        Store.Account a=store.current();if(a==null){noLogin();return;}
+        summary(a,null);
+        space(body,13);
+        LinearLayout mode=card();pad(mode,14,14);
+        LinearLayout top=put(mode,line());
+        boolean enabled=store.radarMode()==2;
+        put(top,label(enabled?"已启用课程位置":"雷达 · "+radarName(),15,INK,true),0,W,1);
+        put(top,btn(enabled?"更改模式":"启用课程位置",TEAL,TINT,()->{if(enabled)radarMode();else changeRadar(a,2);}),W,W);
+        space(mode,8);
+        put(mode,txt("每门课保存一个位置。到课后核对手机定位，只提交一次。失败时请立即改用教学平台。",13,SUB));
+        if(WatchService.running!=null){space(mode,8);put(mode,txt("修改位置前请先暂停监控。",13,WARM));}
+        JSONObject map=store.rooms();
+        List<JSONObject> courses=store.courses();
+        boolean hasCurrent=false,hasOld=false;
+        for(JSONObject c:courses){if(c.optInt("rank")==4)hasCurrent=true;if(c.optInt("rank")<3)hasOld=true;}
+        final boolean current=hasCurrent&&hasOld;
+        List<JSONObject> shown=new ArrayList<>();
+        Set<String> active=new HashSet<>();
+        for(JSONObject c:courses){
+            active.add(c.optString("cid"));
+            if(allTerms||!current||c.optInt("rank")>=3)shown.add(c);
         }
-        options[list.length()]="+  保存手机当前位置";options[list.length()+1]="+  手动添加经纬度";
-        choose("已存位置",options,i->{
-            if(i==list.length()){obtain(p->positionInput(p,true,null));return;}
-            if(i>list.length()){positionInput(null,true,null);return;}
-            JSONObject p=list.optJSONObject(i);
-            choose(p.optString("name"),new String[]{"移到首位","删除此位置"},action->{
-                if(action==0){
-                    list.remove(i);JSONArray ordered=new JSONArray().put(p);
-                    for(int j=0;j<list.length();j++)ordered.put(list.optJSONObject(j));
-                    save("places",ordered);
-                    places();
-                }else ask("删除此位置？",p.optString("name")+"  "+coords(p),"删除",()->{
-                    list.remove(i);if(list.length()==0&&store.num("radar",0)==2)store.set("radar",0);
-                    save("places",list);
-                });
-            });
+        heading((allTerms||!current?"我的课程":"当前课程")+" · "+shown.size(),
+            current&&courses.size()>0?(allTerms?"只看当前":"全部学期"):null,()->{allTerms=!allTerms;render(false);});
+        if(shown.isEmpty()){
+            LinearLayout empty=card();pad(empty,16,20);
+            put(empty,txt(SchoolSync.running()?"正在读取本人的教学平台课程…":"暂无课程，可点上方「刷新」重新同步。",14,SUB));
+        }
+        for(JSONObject c:shown){
+            String cid=c.optString("cid"),term=c.optString("term");
+            JSONObject position=map.optJSONObject(cid);
+            String desc=(term.isEmpty()?"":term+"  ·  ")+"课程 "+cid;
+            if(position!=null)desc+="\n"+position.optString("name")+"\n"+coords(position);
+            entry(card(),"pin",c.optString("title"),desc,position==null?"设置":"管理",()->editRoom(a,c,position));
+            space(body,9);
+        }
+        boolean old=false;
+        for(Iterator<String> iter=map.keys();iter.hasNext();){
+            String id=iter.next();if(active.contains(id))continue;
+            if(!old){heading("已不在课表中的位置",null,null);old=true;}
+            JSONObject p=map.optJSONObject(id);
+            entry(card(),"pin",p.optString("title","课程 "+id),coords(p),"删除",()->deleteRoom(a,id,p));
+            space(body,9);
+        }
+    }
+    void deleteRoom(Store.Account owner,String id,JSONObject point){
+        if(!idle())return;
+        ask("删除此课程位置？",point.optString("name")+"  "+coords(point),"删除",()->{
+            toast(store.room(owner,id,null)?"已删除课程位置":"删除失败，请重试");render(false);
+        });
+    }
+    void editRoom(Store.Account owner,JSONObject course,JSONObject old){
+        if(!idle())return;
+        String id=course.optString("cid");
+        PickLocation persist=p->{
+            if(!idle())return;
+            Attendance.put(p,"title",course.optString("title"));
+            boolean ok=store.room(owner,id,p);
+            toast(!ok?"未能保存，请刷新课程":store.radarMode()==2?"已更新本课位置":"已保存，启用课程位置后生效");
+            render(false);
+        };
+        String[] choices=old==null?new String[]{"保存手机当前位置","手动填写教室坐标"}:
+            new String[]{"更新为手机当前位置","编辑名称和坐标","删除此位置"};
+        choose(course.optString("title"),choices,i->{
+            if(i==0)obtain(p->positionInput(course,p,persist));
+            else if(i==1)positionInput(course,old,persist);
+            else deleteRoom(owner,id,old);
         });
     }
     interface PickLocation{void on(JSONObject p);}
-    void positionInput(JSONObject p,boolean remember,PickLocation use){
+    void positionInput(JSONObject course,JSONObject p,PickLocation use){
         LinearLayout l=col();pad(l,23,8);
-        EditText name=remember?field(l,"备注，如教室名称","",InputType.TYPE_CLASS_TEXT):null;
+        put(l,txt(course.optString("title")+"  ·  请先填纬度，再填经度",13,SUB));
+        EditText name=field(l,"备注，如教室名称",p==null?"":p.optString("name",""),InputType.TYPE_CLASS_TEXT);
+        name.setFilters(new InputFilter[]{new InputFilter.LengthFilter(36)});
         int type=InputType.TYPE_CLASS_NUMBER|InputType.TYPE_NUMBER_FLAG_DECIMAL|InputType.TYPE_NUMBER_FLAG_SIGNED;
         EditText lat=field(l,"纬度（-90 至 90）",p==null?"":String.valueOf(p.optDouble("lat")),type);
         EditText lon=field(l,"经度（-180 至 180）",p==null?"":String.valueOf(p.optDouble("lon")),type);
-        AlertDialog d=new AlertDialog.Builder(this).setTitle(remember?"添加位置":"输入当前位置").setView(l)
-            .setNegativeButton("取消",null).setPositiveButton(remember?"保存":"下一步",null).show();
+        AlertDialog d=new AlertDialog.Builder(this).setTitle("保存课程位置").setView(l)
+            .setNegativeButton("取消",null).setPositiveButton("保存",null).show();
         d.getButton(-1).setOnClickListener(v->{
             try{
                 double a=Double.parseDouble(lat.getText().toString()),b=Double.parseDouble(lon.getText().toString());
                 if(!Rules.point(a,b))throw new IllegalArgumentException();
-                String label=remember?name.getText().toString().trim():"";
+                String label=name.getText().toString().trim();
                 JSONObject pos=Store.obj("name",label.isEmpty()?"课堂位置":label,"lat",a,"lon",b);
-                if(remember)save("places",store.places().put(pos));else use.on(pos);
+                use.on(pos);
                 d.dismiss();
             }catch(Exception e){lat.setError("请检查经纬度数值");}
         });
@@ -438,7 +617,7 @@ public final class MainActivity extends Ui {
                         if(!dialog.isShowing()||isDestroyed()||isFinishing())return;
                         dialog.dismiss();
                         if(pos!=null)use.on(pos);
-                        else info("没有获取到位置","请打开系统定位开关，允许精确定位后重试，也可以手动输入当前坐标。");
+                        else info("没有获取到位置","雷达签到请到教学平台手动完成。保存课程位置时也可手动填写教室坐标。");
                     });
                 }catch(InterruptedException ignored){}
             });
@@ -456,11 +635,8 @@ public final class MainActivity extends Ui {
                 send(s,new Engine.Action(it,false,v,null));
             });return;
         }
-        JSONArray ps=store.places();String[] options=new String[2+ps.length()];
-        options[0]="获取手机当前位置";options[1]="手动输入经纬度";
-        for(int i=0;i<ps.length();i++)options[i+2]=ps.optJSONObject(i).optString("name")+"  "+coords(ps.optJSONObject(i));
-        PickLocation picked=p->ask("确认提交位置？",it.title+"\n"+coords(p)+"\n将跳过自动等待。","提交",()->send(s,new Engine.Action(it,false,null,p)));
-        choose("选择当前位置",options,i->{if(i==0)obtain(picked);else if(i==1)positionInput(null,false,picked);else picked.on(ps.optJSONObject(i-2));});
+        if(it.kind==Rules.RADAR)obtain(p->ask("使用手机定位签到？",it.title+"\n"+coords(p)+"\n本次只提交一次，失败请去教学平台签到。",
+                "提交",()->send(s,new Engine.Action(it,false,null,p))));
     }
     void notificationSettings(){
         try{startActivity(new Intent(Settings.ACTION_APP_NOTIFICATION_SETTINGS).putExtra(Settings.EXTRA_APP_PACKAGE,getPackageName()));}
@@ -471,7 +647,7 @@ public final class MainActivity extends Ui {
         if(!idle())return;
         String number=store.yes("number",true)?"推送后自动提交":"仅提醒";
         String summary="当前账号　"+store.current().name+"\n数字签到　"+number+"\n雷达签到　"+radarName()+"\n提交条件　"+Rules.waitLabel(waitValue())+
-            "\n\n仅在本人到课时使用。可在首页或通知栏暂停监控。";
+            "\n\n数字签到必须在老师发起前开始监控。雷达签到最多提交一次，请本人到课后使用。";
         ask("开始本次监控？",summary,"开始",()->{
             if(Build.VERSION.SDK_INT>=33 && checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS)!=PackageManager.PERMISSION_GRANTED)
                 requestPermissions(new String[]{Manifest.permission.POST_NOTIFICATIONS},103);
@@ -479,7 +655,7 @@ public final class MainActivity extends Ui {
         });
     }
     void prepare(){
-        if(store.num("radar",0)==1&&!Locator.permission(this)){needLocation(this::launch);return;}
+        if(store.radarMode()!=0&&!Locator.permission(this)){needLocation(this::launch);return;}
         launch();
     }
     void launch(){
@@ -501,11 +677,11 @@ public final class MainActivity extends Ui {
         if(code==104){
             Runnable next=grant;grant=null;
             if(Locator.permission(this)&&next!=null)next.run();
-            else toast("未获得精确定位权限，请改用手动选择位置");
+            else toast("未获得精确定位权限，请到教学平台手动签到");
         }
     }
     void privacy(){
-        info("隐私与使用说明","课点签到是个人移植的非官方客户端，请遵守课堂考勤要求。每次只监控一个账号。\n\n通过厦大网页完成认证，应用不读取密码。会话、已存位置、设置及记录由本机 Android 密钥库加密保存。移除账号会删除对应会话和记录，共用的已存位置请在设置中单独删除。\n\n数字签到需提前开始监控。收到的四位签到码仅在对应课程卡片上显示，不写入记录或通知。暂停会断开推送并清除数字码，错过推送时可手动输入。等待策略只统计平台返回的人数，5 秒检查一次，每轮最多 5 分钟。二维码需在校方应用中扫码。\n\n手机定位仅在主动获取位置或已开启自动定位的雷达签到中使用。签到信息直接发往厦大教学平台。请以平台最终记录为准。系统可能因省电或后台时长限制停止监控。");
+        info("隐私与使用说明","课点签到为非官方客户端。请遵守课堂规定，仅在本人到课时使用。\n\n账号由学校网页认证。课程和签到记录通过教学平台读取。仅在本机加密保存会话、设置、课程位置及最近 120 条签到记录，包含收到的数字码和签到人数，不保存班级名单。移除账号同时删除该账号数据。\n\n数字签到必须在老师发起前开启监控。暂停会断开推送，历史记录保留已收到的码，错过的推送无法补收。记录页可以清空本机历史。重新同步会再次获取平台提供的数据。\n\n课程位置按账号、课程分别保存。雷达模式仅在需要定位时读取手机位置，匹配本课位置后才使用保存的坐标。每项雷达签到最多提交一次，失败请立刻在教学平台手动签到。签到结果以平台为准。");
     }
     void licenses(){
         StringBuilder text=new StringBuilder();

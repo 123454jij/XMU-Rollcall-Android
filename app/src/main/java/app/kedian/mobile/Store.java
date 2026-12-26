@@ -95,7 +95,7 @@ final class Store {
     synchronized void remove(String id){
         JSONArray a=array("users");
         for(int i=a.length()-1;i>=0;i--) if(a.optJSONObject(i).optString("id").equals(id))a.remove(i);
-        data.remove("events"+id);
+        for(String k:new String[]{"events","courses","coursesAt","historyAt","attendance","rooms","radarUsed","radarMode"})data.remove(k+id);
         if(str("now","").equals(id)){
             try{data.put("now",a.length()>0?a.optJSONObject(0).optString("id"):"");}
             catch(JSONException ignored){}
@@ -103,22 +103,123 @@ final class Store {
         // Account deletion must survive immediate process death.
         save(true);
     }
-    synchronized JSONArray places(){
-        try{return new JSONArray(array("places").toString());}catch(JSONException e){return new JSONArray();}
+    synchronized long numLong(String k){return data.optLong(k,0L);}
+    private boolean matches(Account expected){
+        Account current=current();
+        return current!=null&&expected!=null&&expected.id.equals(current.id);
     }
-    synchronized ArrayList<JSONObject> history(){
-        Account a=current();ArrayList<JSONObject> list=new ArrayList<>();
+    synchronized void refreshSession(Account original,String cookie){
+        if(!matches(original)||cookie.isEmpty()||cookie.equals(original.cookies))return;
+        Account a=current();
+        if(original.cookies.equals(a.cookies))storeUser(a.id,a.name,cookie,a.wait);
+    }
+    synchronized boolean syncCourses(Account a,List<JSONObject> courses){
+        if(!matches(a))return false;
+        Attendance.put(data,"courses"+a.id,new JSONArray(courses));
+        set("coursesAt"+a.id,System.currentTimeMillis());
+        return true;
+    }
+    synchronized void syncHistory(Account a,List<JSONObject> updates,boolean success){
+        if(!matches(a))return;
+        if(success)Attendance.put(data,"historyAt"+a.id,System.currentTimeMillis());
+        String k="attendance"+a.id;
+        set(k,Attendance.combine(array(k),updates));
+    }
+    private ArrayList<JSONObject> forAccount(String prefix){
+        Account a=current();ArrayList<JSONObject> entries=new ArrayList<>();
         if(a!=null){
-            JSONArray arr=array("events"+a.id);
-            for(int i=arr.length()-1;i>=0;i--)list.add(arr.optJSONObject(i));
+            JSONArray arr=array(prefix+a.id);
+            for(int i=0;i<arr.length();i++)entries.add(arr.optJSONObject(i));
         }
-        return list;
+        return entries;
     }
-    synchronized void log(String id,String title,String detail,int level){
-        JSONArray a=array("events"+id);
-        a.put(obj("time",System.currentTimeMillis(),"title",title,"detail",detail,"level",level));
-        while(a.length()>120)a.remove(0);
-        set("events"+id,a);
+    synchronized ArrayList<JSONObject> history(){return forAccount("attendance");}
+    synchronized ArrayList<JSONObject> courses(){return forAccount("courses");}
+    synchronized void clearHistory(Account a){
+        if(!matches(a))return;
+        data.remove("attendance"+a.id);
+        data.remove("events"+a.id);
+        Attendance.put(data,"historyAt"+a.id,System.currentTimeMillis());
+        save(true);
+    }
+    // Only course and attendance values are stored. Pause/resume, retries and
+    // other service messages are transient and never enter the attendance tab.
+    synchronized boolean received(Account a,String course,String task,String code){
+        if(!matches(a)||!Rules.code(code))return false;
+        String title="";
+        for(JSONObject c:courses())if(course.equals(c.optString("cid"))){title=c.optString("title");break;}
+        for(JSONObject row:history())if((course+"/"+task).equals(Attendance.key(row))){
+            if(row.optInt("kind")!=Rules.NUMBER)return false;
+            title=row.optString("title");break;
+        }
+        if(title.isEmpty())return false;
+        Rules.Item item=new Rules.Item(obj("course_id",course,"rollcall_id",task,"course_title",title,
+                "is_expired",false,"is_number",true,"status","absent"));
+        return note(a,item,code,Attendance.OPEN);
+    }
+    synchronized boolean note(Account a,Rules.Item it,String digits,String state){
+        if(!matches(a)||it.course.isEmpty()||it.rid.isEmpty())return false;
+        String k="attendance"+a.id;
+        JSONArray rows=array(k);
+        JSONObject old=null;
+        for(int i=0;i<rows.length();i++)if(it.key.equals(Attendance.key(rows.optJSONObject(i)))){
+            old=rows.optJSONObject(i);break;
+        }
+        if(it.expired&&it.time<=0&&old==null)return false;
+        long when=it.time>0?it.time:old==null?System.currentTimeMillis():old.optLong("time");
+        JSONObject row=obj("cid",it.course,"rid",it.rid,"title",it.title,"time",when,"kind",it.kind,
+                "status",state,"local",true,"estimate",it.time==0);
+        if(it.kind==Rules.NUMBER&&Rules.code(digits))Attendance.put(row,"code",digits);
+        Attendance.merge(old,row);
+        if(old!=null&&old.optString("status").equals(row.optString("status"))&&old.optInt("kind")==it.kind&&
+                old.optString("code").equals(row.optString("code"))&&old.optLong("time")==when)return false;
+        set(k,Attendance.combine(rows,Collections.singletonList(row)));
+        return true;
+    }
+    synchronized int radarMode(){
+        Account a=current();return a==null?0:num("radarMode"+a.id,0);
+    }
+    synchronized JSONObject rooms(){
+        Account a=current();JSONObject o=a==null?null:data.optJSONObject("rooms"+a.id);
+        try{return o==null?new JSONObject():new JSONObject(o.toString());}catch(JSONException e){return new JSONObject();}
+    }
+    synchronized JSONObject enrolledRooms(){
+        JSONObject all=rooms(),result=new JSONObject();
+        for(JSONObject c:courses()){
+            String id=c.optString("cid");JSONObject point=all.optJSONObject(id);
+            if(point!=null)Attendance.put(result,id,point);
+        }
+        return result;
+    }
+    synchronized boolean room(Account a,String course,JSONObject point){
+        if(!matches(a)||Rules.id(course).isEmpty())return false;
+        JSONObject map=rooms();
+        if(point!=null){
+            if(!Rules.point(point.optDouble("lat"),point.optDouble("lon")))return false;
+            boolean enrolled=false;
+            for(JSONObject item:courses())if(course.equals(item.optString("cid")))enrolled=true;
+            if(!enrolled)return false;
+            Attendance.put(map,course,point);
+        }else map.remove(course);
+        Attendance.put(data,"rooms"+a.id,map);
+        if(map.length()==0&&radarMode()==2)Attendance.put(data,"radarMode"+a.id,0);
+        save(true);return !writeError;
+    }
+    // Commit the one-shot guard BEFORE sending. Clearing the displayed
+    // history, stopping the process or opening the same course cannot replay a PUT.
+    synchronized boolean radarUsed(Account a,String key){
+        if(!matches(a))return true;
+        JSONArray seen=array("radarUsed"+a.id);
+        for(int i=0;i<seen.length();i++)if(key.equals(seen.optString(i)))return true;
+        return false;
+    }
+    synchronized boolean claimRadar(Account a,String key){
+        if(radarUsed(a,key))return false;
+        String name="radarUsed"+a.id;
+        JSONArray seen=array(name);seen.put(key);
+        while(seen.length()>512)seen.remove(0);
+        Attendance.put(data,name,seen);save(true);
+        return !writeError;
     }
 }
 
